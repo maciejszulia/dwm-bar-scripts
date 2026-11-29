@@ -13,7 +13,7 @@ also change desktop state; this is a workstation configuration, not a portable i
 
 | Script | Behaviour | Additional requirements |
 |---|---|---|
-| `weather` | Reads forecast JSON/JSONL directly and rotates compact facts next to the 3 days of `forecast3`; the whole weather section stays 80 characters wide. IMGW-PIB level 1 warnings (strong wind, severe frost, heavy snow, freezing rain, heavy rain, ground frost in spring) and sudden forecast turns blink until clicked; `--facts`, `--ack` and `--turn` control the display. | `jq`, GNU `date`, forecast files, `next3` from `energy fetch` for the warnings of the next 3 days; `pkill` for bar refresh; optional `~/.config/dwm-bar/location` with one line `lat lon` for the sun times. |
+| `weather` | Reads forecast JSON/JSONL directly and rotates compact facts next to the 3 days of `forecast3`; the whole weather section stays 80 characters wide. Sparklines of the next 24 h (12 bars of 2 h, U+2581–U+2588) for temperature, rain or snow and gusts join the rotation when they fit whole. IMGW-PIB level 1 warnings (strong wind, severe frost, heavy snow, freezing rain, heavy rain, ground frost in spring) and sudden forecast turns blink until clicked; `--facts`, `--ack` and `--turn` control the display. | `jq`, GNU `date`, forecast files, `next3` from `energy fetch` for the warnings of the next 3 days; `pkill` for bar refresh; optional `~/.config/dwm-bar/location` with one line `lat lon` for the sun times. |
 | `ping-artix` | Prints a cached result and starts a background measurement, at most once per configured interval. | `ping`, `awk`; network access to `PING_HOST` (default `artixlinux.org`). |
 | `cc-usage` | Reads the last cached Claude limits, marking passed reset times with `?`. | `jq`, GNU `date`, `~/.claude/rate_limits.json`. |
 | `codex-usage` | Searches the 20 newest rollout files for the last matching primary-limit entry. | `jq`, GNU `find`/`date`, local Codex logs; supports the recorded payload shape, not every CLI version. |
@@ -45,9 +45,9 @@ unshare --user --map-root-user --pid --fork --mount-proc --net \
   env TZ=Europe/Warsaw ./weather --test
 ```
 
-On 29 November 2026 this returned **64 checks passed** (10 of them from
-`forecast3`), with no failures. It validates forecast formatting, section width,
-rotation, warnings and alerts, not hardware or live services.
+On 29 November 2026 this returned **78 checks passed** (10 of them from
+`forecast3`), with no failures. It validates forecast formatting, sparklines,
+section width, rotation, warnings and alerts, not hardware or live services.
 The explicit timezone is required by the sunrise/sunset fixtures.
 
 `cpu --test` redirects its state to a temporary home but still reads hardware;
