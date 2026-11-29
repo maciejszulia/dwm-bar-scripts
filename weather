@@ -30,6 +30,8 @@ FACT_GUST=${WEATHER_FACT_GUST:-10.8}	# m/s; a gust shows from Beaufort 6 ("stron
 # The cache has gusts, not the mean wind the wind chill needs. Open-Meteo gives gust/mean = 2.04 as the median
 # (p25 1.97, p75 2.17) over the 668 hours with a mean of at least 5 km/h at this point, 30 days to 2026-11-29.
 GUST_FACTOR=${WEATHER_GUST_FACTOR:-2}
+SPARK_HOURS=${WEATHER_SPARK_HOURS:-24}	# sparkline window from the current hour...
+SPARK_BARS=${WEATHER_SPARK_BARS:-12}	# ...cut into this many bars, 2 h each by default
 
 # IMGW-PIB level 1 warnings, "Kryteria ostrzeżeń meteorologicznych", in force from 1 July 2017 (the IMGW table as a
 # municipality publishes it): https://miasto.zgierz.pl/sites/default/files/pliki/aktualnosci/2017/2017-07-01_kryteria-wydawania-ostrzeze-meteoroloicznych.pdf
@@ -106,6 +108,13 @@ def kind($mm; $t): if $t <= 0 then "snow" elif $mm >= 4 then "heavy rain" else "
 # T <= 0 degC and V >= 5 km/h, so outside that range there is no "feels" fact.
 def chill($t; $v): if $t != null and $t <= 0 and $v >= 5
 	then 13.12 + 0.6215 * $t - 11.37 * pow($v; 0.16) + 0.3965 * $t * pow($v; 0.16) else null end;
+# A sparkline, 1 glyph a bar from U+2581 (at $lo) to U+2588 (at $hi). A bar without data (null) is a space; when
+# every bar is equal, every bar sits at level 4, U+2584. With $wet, a bar with any water never looks dry.
+def spark($lo; $hi; $wet): (map(select(. != null)) | min == max) as $flat
+	| map(if . == null then " " elif $wet and . <= 0 then "▁" elif $flat then "▄"
+	      else ((. - $lo) * 7 / ($hi - $lo) | rnd) as $l | [9601 + (if $wet and $l < 1 then 1 else $l end)] | implode end)
+	| add;
+def amount: if . < 1 then (. * 10 | rnd) / 10 else rnd end;
 
 (.fetchedAt // 0) as $fetched
 | (($now * 1000) - $fetched) as $stale
@@ -131,6 +140,31 @@ def chill($t; $v): if $t != null and $t <= 0 and $v >= 5
     | ([ $f[] | select(((.targetHour | epoch) - $n0) <= $h * 3600) ] | max_by(.precipProb)) as $prob
     | nextsun($lat; $lon; true; $now) as $sunrise
     | nextsun($lat; $lon; false; $now) as $sunset
+    # sparklines over $wh hours from the current hour in $nb bars; a bar is drawn only when every hour of it has data
+    | ($nowstr[0:13] + ":00" | epoch) as $h0
+    | (if $nb < 1 or $wh < 1 then [] else
+        [ $f[] | . + { k: ((((.targetHour | epoch) - $h0) / 3600) | floor) } | select(.k >= 0 and .k < $wh) ] as $win
+        | [ range(0; $nb) as $i | [ range(0; $wh) | select((. * $nb / $wh | floor) == $i) ] | length ] as $need
+        | [ range(0; $nb) as $i | [ $win[] | select((.k * $nb / $wh | floor) == $i) ]
+            | if length == $need[$i] then . else null end ] as $bars
+        | ($bars | map(if . == null then null else map(.tempC) | add / length end)) as $tb   # mean of the bar
+        | ($bars | map(if . == null then null else map(.precipMm) | add end)) as $rb        # sum of the bar
+        | ($bars | map(if . == null then null else map(.windGustKmh) | max / 3.6 end)) as $gb   # strongest gust, m/s
+        | ($win | map(.precipMm) | add // 0) as $water
+        | ($win | map(select((.tempC | rnd) <= 0) | .precipMm) | add // 0) as $snow
+        | ($win | map(.windGustKmh) | max) as $gmax
+        | [ (if ($tb | map(select(. != null)) | length) > 0
+             then "T \($wh)h \($tb | spark(($tb | map(select(. != null)) | min); ($tb | map(select(. != null)) | max); false)) \($win | map(.tempC) | min | rnd)/\($win | map(.tempC) | max | rnd)°"
+             else empty end),
+            # snow when most of the water falls at a temperature the facts call snow: 10 mm of water = 7 cm
+            (if $water > 0 then
+               (if $snow >= $water - $snow then ["snow", $water * 0.7, "cm"] else ["rain", $water, "mm"] end) as [$w, $a, $u]
+               | "\($w) \($wh)h \($rb | spark(0; ($rb | map(select(. != null)) | max); true)) \($a | amount)\($u)"
+             else empty end),
+            (if $gmax != null and $gmax / 3.6 >= $gmin
+             then "gust \($wh)h \($gb | spark(0; ($gb | map(select(. != null)) | max); false)) \($gmax / 3.6 | rnd)m/s"
+             else empty end) ]
+      end) as $charts
     | [ $rainfact,
         (if $feels != null and $feels < $temp then "feels \($feels)°" else null end),
         (if $low == null then null else "low \($low.tempC | rnd)° \($low.targetHour | when($today))" end),
@@ -141,7 +175,8 @@ def chill($t; $v): if $t != null and $t <= 0 and $v >= 5
          then "gust \($gust.windGustKmh / 3.6 | rnd)m/s \($gust.targetHour | when($today))" else null end),
         (if ($rainfact | startswith("no rain")) and $prob != null and $prob.precipProb >= 50
          then "rain \($prob.precipProb | rnd)% \($prob.targetHour | hhmm)" else null end) ]
-    | map(select(. != null)) | .[]
+    # a sparkline is never cut: it joins the rotation only when it fits whole next to the 3 days
+    | map(select(. != null)) + [ $charts[] | select(length <= $room) ] | .[]
   )
   end
 '
@@ -230,7 +265,8 @@ rebuild() {
 	{
 		echo "$NOW ${f3w:-0}"
 		[ -f "$CACHE" ] && jq -r --argjson now "$NOW" --argjson h "$HOURS" --argjson lat "$LAT" --argjson lon "$LON" \
-			--argjson gf "$GUST_FACTOR" --argjson gmin "$FACT_GUST" "$FACTS_JQ" "$CACHE" 2>/dev/null
+			--argjson gf "$GUST_FACTOR" --argjson gmin "$FACT_GUST" --argjson room "$(( WIDTH - 2 - ${f3w:-0} ))" \
+			--argjson nb "$SPARK_BARS" --argjson wh "$SPARK_HOURS" "$FACTS_JQ" "$CACHE" 2>/dev/null
 	} > "$FACTS.tmp"
 	[ "$(wc -l < "$FACTS.tmp")" -gt 1 ] || echo 'weather: no data' >> "$FACTS.tmp"
 	mv "$FACTS.tmp" "$FACTS"
@@ -307,6 +343,7 @@ case ${1:-} in
 	PATH=$t_dir/bin:$PATH
 	export PATH
 	"$F3" --test || t_fail=1
+	printf '%s 0\n' "$T0" > "$t_dir/facts.spin"	# the bar shows fact 1 at T0, however many facts there are
 
 	day() { LC_ALL=C date -d "@$(( T0 + $1 * 3600 ))" +%a; }	# $1 hours after T0, as the bar names the weekday
 
@@ -451,6 +488,34 @@ $(cat "$t_dir/out")"
 	printf '%s\nno rain 4h 15°\n' "$T0" > "$t_dir/facts"; touch -d '1 minute ago' "$t_dir/cache.json" "$t_dir/temps.json"
 	T_REBUILD=3600 run; T_REBUILD=''; width 'width after an old facts file'
 	mktemps '[]'
+
+	# sparklines: 12 bars of 2 h from the current hour; they join the rotation only when they fit whole
+	spark() {	# $1 label, $2 jq filter over the hours, $3 the wanted line
+		mkhours "$2"; rm -f "$t_dir/facts"; run --facts; has "$1" "$3"
+	}
+	spark 'temperature sparkline, means of 2 h' '.hourly |= [ to_entries[] | .value + { tempC: ([-0.5,-1.5,-1.5,-2.5,-2.5,-3.5,-3.5,-4.5,-4.5,-5.5,-5.5,-6.5,-6.5,-5.5,-5.5,-4.5,-4.5,-3.5,-3.5,-2.5,-2.5,-1.5,-1.5,-0.5][.key]) } ]' \
+		'T 24h █▇▅▄▂▁▁▂▄▅▇█ -6/0°'
+	hasnt 'no rain sparkline on a dry day' 'rain 24h'
+	hasnt 'no gust sparkline below 10.8 m/s' 'gust 24h'
+	wet='.hourly[6].precipMm = 1 | .hourly[7].precipMm = 2 | .hourly[8].precipMm = 3 | .hourly[9].precipMm = 3 | .hourly[10].precipMm = 1.5 | .hourly[20].precipMm = 0.1'
+	spark 'rain sparkline, sums of 2 h from 0' "$wet" 'rain 24h ▁▁▁▅█▃▁▁▁▁▂▁ 11mm'
+	spark 'snow sparkline at -2 degC' ".hourly[] |= (.tempC = -2) | $wet" 'snow 24h ▁▁▁▅█▃▁▁▁▁▂▁ 7cm'
+	spark 'gust sparkline, strongest of 2 h from 0' '.hourly |= [ to_entries[] | .value + { windGustKmh: ([18,13,30,25,45,40,54,49,40,35,25,20,15,10,12,7,12,7,10,5,20,15,22,17][.key]) } ]' \
+		'gust 24h ▃▅▇█▆▄▃▃▃▂▄▄ 15m/s'
+	spark 'equal temperatures sit at level 4' '.hourly[] |= (.precipMm = 0.5 | .windGustKmh = 40)' 'T 24h ▄▄▄▄▄▄▄▄▄▄▄▄ 5/5°'
+	has 'equal rain sits at level 4' 'rain 24h ▄▄▄▄▄▄▄▄▄▄▄▄ 12mm'
+	has 'equal gusts sit at level 4' 'gust 24h ▄▄▄▄▄▄▄▄▄▄▄▄ 11m/s'
+	spark 'a bar with an hour without data is a space' 'del(.hourly[4])' 'T 24h ▄▄ ▄▄▄▄▄▄▄▄▄ 5/5°'
+	# 3 long days leave 19 characters, so the 25-character sparkline stays out of the rotation instead of being cut
+	mktemps '[["2026-07-14",18,31,95,24.6,0,17.2],["2026-07-15",16,27,80,6,0,8],["2026-07-16",15,26,51,1,null,5]]'
+	spark 'a sparkline too long for the room...' '.' 'no rain 4h '
+	hasnt '...stays out of the rotation' '24h'
+	mktemps '[]'
+	# on the bar: here the temperature sparkline is fact 6 (rain, low, high, sunrise, sunset, sparkline)
+	mkhours '.'; rm -f "$t_dir/facts"; printf '%s 5\n' "$T0" > "$t_dir/facts.spin"
+	run; has 'a sparkline on the bar' 'T 24h ▄▄▄▄▄▄▄▄▄▄▄▄ 5/5°'
+	width 'width with a sparkline on the bar'
+	printf '%s 0\n' "$T0" > "$t_dir/facts.spin"
 
 	# IMGW level 1 warnings, each from the hourly cache and from the daily forecast
 	warn() {	# $1 label, $2 the wanted start of the bar line, $3 the test time (default T0); a warning blinks, so an odd second shows it plain
