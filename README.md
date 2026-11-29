@@ -13,7 +13,7 @@ also change desktop state; this is a workstation configuration, not a portable i
 
 | Script | Behaviour | Additional requirements |
 |---|---|---|
-| `weather` | Reads forecast JSON/JSONL directly, rotates facts, shows change alerts; `--facts`, `--ack` and `--turn` control the display. | `jq`, GNU `date`, forecast files; `pkill` for bar refresh. |
+| `weather` | Reads forecast JSON/JSONL directly and rotates compact facts next to the 3 days of `forecast3`; the whole weather section stays 80 characters wide. IMGW-PIB level 1 warnings (strong wind, severe frost, heavy snow, freezing rain, heavy rain, ground frost in spring) and sudden forecast turns blink until clicked; `--facts`, `--ack` and `--turn` control the display. | `jq`, GNU `date`, forecast files, `next3` from `energy fetch` for the warnings of the next 3 days; `pkill` for bar refresh; optional `~/.config/dwm-bar/location` with one line `lat lon` for the sun times. |
 | `ping-artix` | Prints a cached result and starts a background measurement, at most once per configured interval. | `ping`, `awk`; network access to `PING_HOST` (default `artixlinux.org`). |
 | `cc-usage` | Reads the last cached Claude limits, marking passed reset times with `?`. | `jq`, GNU `date`, `~/.claude/rate_limits.json`. |
 | `codex-usage` | Searches the 20 newest rollout files for the last matching primary-limit entry. | `jq`, GNU `find`/`date`, local Codex logs; supports the recorded payload shape, not every CLI version. |
@@ -25,7 +25,7 @@ also change desktop state; this is a workstation configuration, not a portable i
 | `pogoda` | Forwards arguments to `~/agrocamping-recepcja/scripts/pogoda.mjs`. | Node.js and the separate reception checkout; may fetch weather according to the arguments. |
 | `energy` | Power for the house and the campsite behind one Energa meter (G12w): Energa "Mój Licznik" minus the SUPLA sub-meter. Facts `all`, `house` and `camp` with kWh and zł for today, week, month and year, a 7 and 30 day forecast and deviations join the weather rotation; `energy report` prints the breakdown; `energy --test` runs 16 checks. | Python 3 stdlib; `~/.config/energa/credentials` and `~/.config/supla/token` (mode 600); the `energy` runit service runs `energy fetch` hourly. |
 | `energy-charts` | Writes a printable A4 power report (`report.html`, `report.pdf`) with monthly, daily and temperature charts and findings, grayscale for a mono laser. | Python 3 stdlib, `chromium` for the PDF, state from `energy fetch`. |
-| `forecast3` | The next 3 days as weekday, weather icon and daily minimum, coloured by dwm schemes 6 snow, 7 rain, 8 sun; click signals in `blocks.h` start at 9. | `jq`, Nerd Font, `next3` from `energy fetch`. |
+| `forecast3` | The next 3 days in English and compact: weekday, 3-letter sky word, daily minimum/maximum, rain in mm or snow in cm and the strongest gust in m/s, e.g. `Mon OVC -6/-1 2mm 11`; a value below its threshold is left out. Coloured by dwm schemes 6 snow, 7 rain, 8 sun; click signals in `blocks.h` start at 9. `forecast3 --test` runs its checks. | `jq`, `next3` from `energy fetch`. |
 
 `weather` defaults to `~/.local/state/agrocamping-recepcja/pogoda.json` and the
 adjacent `.jsonl` history. It does not call `pogoda` or fetch forecasts itself.
@@ -35,8 +35,9 @@ or prove that service's schedule. `WEATHER_CACHE`, `WEATHER_LOG` and
 
 ## Offline check
 
-`weather --test` uses synthetic forecast files. It also exercises handlers that
-call `pkill`, so isolate its process namespace to avoid signalling a running bar.
+`weather --test` uses synthetic forecast files and also runs `forecast3 --test`.
+It puts a stub `pkill` first in `PATH`, so the click handlers it exercises do not
+signal a running bar; a separate process namespace isolates it further.
 On Linux with unprivileged user namespaces enabled:
 
 ```sh
@@ -44,8 +45,9 @@ unshare --user --map-root-user --pid --fork --mount-proc --net \
   env TZ=Europe/Warsaw ./weather --test
 ```
 
-On 21 September 2026 this returned **26 checks passed**, with no failures.
-It validates forecast formatting/rotation/alerts, not hardware or live services.
+On 29 November 2026 this returned **64 checks passed** (10 of them from
+`forecast3`), with no failures. It validates forecast formatting, section width,
+rotation, warnings and alerts, not hardware or live services.
 The explicit timezone is required by the sunrise/sunset fixtures.
 
 `cpu --test` redirects its state to a temporary home but still reads hardware;
