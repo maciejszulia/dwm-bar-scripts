@@ -1,38 +1,77 @@
 #!/bin/sh
-# Weather for the dwm bar. Facts come from the same forecast cache `pogoda`
-# reads; the bar shows one at a time, in rotation. A sudden turn in the
-# forecast blinks red until the status is clicked — that runs `weather --ack`.
+# Weather for the dwm bar. Facts come from the same forecast cache `pogoda` reads; the bar shows one at a time,
+# in rotation, right after the 3 days of `forecast3`. An IMGW level 1 warning or a sudden turn in the forecast
+# blinks red until the status is clicked — that runs `weather --ack`.
 # ponytail: every knob lives here, each overridable from the environment.
 HOURS=${WEATHER_HOURS:-4}	# rain horizon, also spelled out on the bar
 DWELL=${WEATHER_DWELL:-30}	# seconds per fact
 REBUILD=${WEATHER_REBUILD:-300}	# seconds between recomputes
-LAT=${WEATHER_LAT:-53.7784}	# Olsztyn; the sun times are computed here, the cache has none
-LON=${WEATHER_LON:-20.4801}
+WIDTH=${WEATHER_WIDTH:-80}	# the whole section (forecast3, 2 spaces, the fact, its padding), so the blocks left of it stay put
+LAT=${WEATHER_LAT:-} LON=${WEATHER_LON:-}	# the sun times are computed here, the cache has none
+LOCATION=${WEATHER_LOCATION:-$HOME/.config/dwm-bar/location}	# 1 line "lat lon"; the repository is public, the point stays out of it
+if [ -z "$LAT$LON" ] && [ -r "$LOCATION" ]; then
+	# a file is a trust boundary: only 2 numbers in range get through, as plain JSON numbers
+	ll=$(awk 'NR == 1 && $1 + 0 == $1 && $2 + 0 == $2 && $1 >= -90 && $1 <= 90 && $2 >= -180 && $2 <= 180 {
+		printf "%.6f %.6f\n", $1, $2 }' "$LOCATION" 2>/dev/null)
+	[ -n "$ll" ] && { LAT=${ll% *}; LON=${ll#* }; }
+fi
+LAT=${LAT:-53.7784} LON=${LON:-20.4801}	# fallback: the centre of Olsztyn
 CACHE=${WEATHER_CACHE:-$HOME/.local/state/agrocamping-recepcja/pogoda.json}
 LOG=${WEATHER_LOG:-${CACHE%.json}.jsonl}
 FACTS=${WEATHER_FACTS:-$HOME/.cache/weather-facts}
-WIDTH=${WEATHER_WIDTH:-31}	# every fact is padded to this many characters, so the blocks left of it stay put
-# gawk counts characters, not bytes; colour codes (bytes 1-31) take no room on the bar, so they do not count
-pad() { LC_ALL=C.UTF-8 awk -v w="$WIDTH" '{ v = $0; gsub(/[\001-\037]/, "", v); n = w - length(v); printf "%s%*s\n", $0, (n > 0 ? n : 0), "" }'; }
+TEMPS=${FORECAST3_STATE:-$HOME/.local/state/energy/temps.json}	# the days after today, as forecast3 reads them
+case $0 in */*) F3=${0%/*}/forecast3 ;; *) F3=forecast3 ;; esac
 NOW=${WEATHER_NOW:-$(date +%s)}
-ALERT=$FACTS.alert
-ACK=$FACTS.ack
+ALERT=$FACTS.alert	# one alert a line: "<kind>\t<text>", the soonest first
+ACK=$FACTS.ack	# the kinds clicked away, one a line
 SPIN=$FACTS.spin	# "<scroll time> <fact offset>", written by --turn
 
-# ponytail: alert thresholds are guesses; one place to turn them up
+FACT_GUST=${WEATHER_FACT_GUST:-10.8}	# m/s; a gust shows from Beaufort 6 ("strong breeze") up, as in forecast3
+# The cache has gusts, not the mean wind the wind chill needs. Open-Meteo gives gust/mean = 2.04 as the median
+# (p25 1.97, p75 2.17) over the 668 hours with a mean of at least 5 km/h at this point, 30 days to 2026-11-29.
+GUST_FACTOR=${WEATHER_GUST_FACTOR:-2}
+
+# IMGW-PIB level 1 warnings, "Kryteria ostrzeżeń meteorologicznych", in force from 1 July 2017 (the IMGW table as a
+# municipality publishes it): https://miasto.zgierz.pl/sites/default/files/pliki/aktualnosci/2017/2017-07-01_kryteria-wydawania-ostrzeze-meteoroloicznych.pdf
+# The IMGW glossary gives the same entry points: https://imgw.pl/wp-content/uploads/2024/10/slownik-dla-mediow_cmok_0.pdf (X)
+WARN_GUST=${WEATHER_WARN_GUST:-20}	# m/s; strong wind: gusts 20 < V <= 25 m/s, or a mean wind 15 < V <= 20 m/s the cache lacks
+WARN_COLD=${WEATHER_WARN_COLD:--15}	# degC; severe frost: -25 <= Tmin <= -15
+WARN_SNOW12=${WEATHER_WARN_SNOW12:-10}	# cm; heavy snow: 10 <= E < 15 cm of new snow in up to 12 h...
+WARN_SNOW24=${WEATHER_WARN_SNOW24:-15}	# cm; ...or 15 <= E <= 20 cm in up to 24 h
+WARN_RAIN=${WEATHER_WARN_RAIN:-30}	# mm; heavy rain: 30 <= R < 50 mm in up to 24 h
+# freezing precipitation (freezing rain or drizzle that glazes, any amount) is the WMO code 56, 57, 66 or 67 of a day
+# ponytail: IMGW names no dates for "spring growth"; April to June is an assumption, the months are the knob
+WARN_FROST=${WEATHER_WARN_FROST:-4 5 6}	# ground frost in those months: Tmin < 0 degC while the daily mean Ts > 0 degC
+
+# Turn alerts compare two forecast runs. IMGW has no criteria for a change of forecast, so these stay rules of thumb.
 RAIN_TURN=3	# mm of difference in the 6h precipitation total
 GUST_TURN=20	# km/h a gust has to gain...
 GUST_MIN=50	# ...and it only counts above this
 TEMP_TURN=5	# °C shift on any of the six hours
 
+# visible width of stdin: jq counts characters, not bytes; colour codes (bytes 1-31) take no room on the bar
+vislen() { jq -Rrs 'gsub("[\u0001-\u001f]"; "") | length'; }
+
+# Fit one plain line into the room forecast3 ($f3w characters, measured by rebuild) leaves in the section:
+# whole words drop from the end, spaces fill the rest.
+fit() {
+	jq -Rr --argjson room "$(( WIDTH - 2 - ${f3w:-0} ))" '
+		gsub("[\u0001-\u001f]"; "")
+		| until(length <= $room or (contains(" ") | not); sub(" [^ ]*$"; ""))
+		| .[:([$room, 0] | max)]
+		| . + ([range(0; $room - length) | " "] | add // "")'
+}
+
 FACTS_JQ='
 def rnd: (. + 0.5) | floor;
 def epoch: strptime("%Y-%m-%dT%H:%M") | mktime;
 def hhmm: .[11:16];
+def wd: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][.[0:10] | strptime("%Y-%m-%d") | mktime | strftime("%w") | tonumber];
+def when($today): if .[0:10] == $today then hhmm else "\(wd) \(hhmm)" end;
 def span($m):
-	if   $m < 60   then "\($m) min"
+	if   $m < 60   then "\($m)min"
 	elif $m < 1440 then "\(($m + 30) / 60 | floor)h"
-	else                (($m + 720) / 1440 | floor) as $v | "\($v) day\(if $v == 1 then "" else "s" end)"
+	else                "\(($m + 720) / 1440 | floor)d"
 	end;
 def pi: 4 * (1 | atan);
 def rad: . * pi / 180;
@@ -61,8 +100,12 @@ def nextsun($lat; $lon; $rise; $t):
 	| [ suntime($lat; $lon; $rise; $mid), suntime($lat; $lon; $rise; $mid + 86400) ]
 	| map(select(. != null and . > $t)) | first;
 def kind($mm; $t): if $t <= 0 then "snow" elif $mm >= 4 then "heavy rain" else "rain" end;
-# cloudPct only lands once the recepcja fetch asks for it; until then: no adjective
-def sky($c): if $c == null then "" elif $c < 20 then "clear " elif $c < 60 then "partly " else "cloudy " end;
+# Wind chill of the JAG/TI index, Environment and Climate Change Canada, "Technical documentation: Historical Hourly
+# Climate Station Data", section Wind Chill: https://www.canada.ca/en/environment-climate-change/services/climate-change/canadian-centre-climate-services/display-download/technical-documentation-hourly-data.html
+# W = 13.12 + 0.6215 T - 11.37 V^0.16 + 0.3965 T V^0.16, T air degC, V wind km/h at 10 m. ECCC uses it only for
+# T <= 0 degC and V >= 5 km/h, so outside that range there is no "feels" fact.
+def chill($t; $v): if $t != null and $t <= 0 and $v >= 5
+	then 13.12 + 0.6215 * $t - 11.37 * pow($v; 0.16) + 0.3965 * $t * pow($v; 0.16) else null end;
 
 (.fetchedAt // 0) as $fetched
 | (($now * 1000) - $fetched) as $stale
@@ -76,10 +119,11 @@ def sky($c): if $c == null then "" elif $c < 20 then "clear " elif $c < 60 then 
     | ($f[0].tempC | rnd) as $temp
     | ([ $f[] | select(.precipMm > 0) ] | first) as $rain
     | (if $rain == null then null else ((($rain.targetHour | epoch) - $n0) / 60 | floor) end) as $rm
-    | (if   $rain == null or $rm > $h * 60 then "no rain in \(span($h * 60)) \($temp)°C"
-       elif $rm <= 0 then "\(kind($rain.precipMm; ($rain.tempC | rnd))) now \($rain.precipMm) mm \($temp)°C"
-       else "\(kind($rain.precipMm; ($rain.tempC | rnd))) in \(span($rm)) \($rain.precipMm) mm \($temp)°C"
+    | (if   $rain == null or $rm > $h * 60 then "no rain \(span($h * 60)) \($temp)°"
+       elif $rm <= 0 then "\(kind($rain.precipMm; ($rain.tempC | rnd))) now \($rain.precipMm)mm \($temp)°"
+       else "\(kind($rain.precipMm; ($rain.tempC | rnd))) in \(span($rm)) \($rain.precipMm)mm \($temp)°"
        end) as $rainfact
+    | (chill($f[0].tempC; ($f[0].windGustKmh // 0) / $gf) | if . == null then null else rnd end) as $feels
     | [ $f[] | select(((.targetHour | epoch) - $n0) <= 86400) ] as $day1
     | ([ $day1[] | select((.targetHour[11:13] | tonumber) as $x | $x >= 22 or $x <= 7) ] | min_by(.tempC)) as $low
     | ([ $day1[] | select((.targetHour[11:13] | tonumber) as $x | $x >= 8 and $x <= 20) ] | max_by(.tempC)) as $high
@@ -88,21 +132,65 @@ def sky($c): if $c == null then "" elif $c < 20 then "clear " elif $c < 60 then 
     | nextsun($lat; $lon; true; $now) as $sunrise
     | nextsun($lat; $lon; false; $now) as $sunset
     | [ $rainfact,
-        (if $low == null then null
-         else "night \(sky($low.cloudPct))tlow \($low.tempC | rnd)°C at \($low.targetHour | hhmm)" end),
-        (if $high == null then null
-         else "\(if $high.targetHour[0:10] == $today then "today" else "tomorrow" end) tmax \($high.tempC | rnd)°C at \($high.targetHour | hhmm)" end),
-        (if $sunrise == null then null
-         else "sunrise in \(span(($sunrise - $now) / 60 | floor)) at \($sunrise | strflocaltime("%H:%M"))" end),
-        (if $sunset == null then null
-         else "sunset in \(span(($sunset - $now) / 60 | floor)) at \($sunset | strflocaltime("%H:%M"))" end),
-        (if $gust != null and $gust.windGustKmh >= 40
-         then "gusts \($gust.windGustKmh | rnd) km/h \(if $gust.targetHour[0:10] == $today then "at" else "tomorrow" end) \($gust.targetHour | hhmm)" else null end),
+        (if $feels != null and $feels < $temp then "feels \($feels)°" else null end),
+        (if $low == null then null else "low \($low.tempC | rnd)° \($low.targetHour | when($today))" end),
+        (if $high == null then null else "high \($high.tempC | rnd)° \($high.targetHour | when($today))" end),
+        (if $sunrise == null then null else "sunrise \($sunrise | strflocaltime("%H:%M"))" end),
+        (if $sunset == null then null else "sunset \($sunset | strflocaltime("%H:%M"))" end),
+        (if $gust != null and $gust.windGustKmh / 3.6 >= $gmin
+         then "gust \($gust.windGustKmh / 3.6 | rnd)m/s \($gust.targetHour | when($today))" else null end),
         (if ($rainfact | startswith("no rain")) and $prob != null and $prob.precipProb >= 50
-         then "rain chance \($prob.precipProb | rnd)% at \($prob.targetHour | hhmm)" else null end) ]
+         then "rain \($prob.precipProb | rnd)% \($prob.targetHour | hhmm)" else null end) ]
     | map(select(. != null)) | .[]
   )
   end
+'
+
+# IMGW warnings from the hourly cache (today and tomorrow) and from the daily forecast (the 3 days after today).
+# The first warning of a kind wins, so an hourly one, with its hour, beats a daily one.
+WARN_JQ='
+def rnd: (. + 0.5) | floor;
+def epoch: strptime("%Y-%m-%dT%H:%M") | mktime;
+def wd: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][.[0:10] | strptime("%Y-%m-%d") | mktime | strftime("%w") | tonumber];
+def when($today): if .[0:10] == $today then .[11:16] else "\(wd) \(.[11:16])" end;
+# the largest sum of .v over $n hours in a row, with the hour that ends it; on a tie the earliest end wins
+def peak($n): . as $a | [ range(0; length) | { h: $a[.].targetHour, s: ([ $a[([. - $n + 1, 0] | max):(. + 1)][].v ] | add) } ]
+	| sort_by(0 - .s) | first;
+
+($now | strflocaltime("%Y-%m-%dT%H:%M")) as $nowstr
+| ($nowstr | epoch) as $n0
+| $nowstr[0:10] as $today
+| ($frost | split(" ") | map(select(. != "") | tonumber) | index([$nowstr[5:7] | tonumber]) != null) as $spring
+| [ $c[0].hourly[]? | select(((.targetHour | epoch) - $n0) > -3600) ] as $f
+| [ $t[0].next3[]? | select(type == "array" and length >= 4 and .[1] != null and .[2] != null and .[0] > $today) ] as $d
+| [
+    ([ $f[] | select(.windGustKmh / 3.6 > $gust) ]
+     | if length > 0 then { k: "wind", t: .[0].targetHour, x: "wind \(map(.windGustKmh) | max / 3.6 | rnd)m/s \(.[0].targetHour | when($today))" } else empty end),
+    ($d[] | select((.[6] // 0) > $gust) | { k: "wind", t: .[0], x: "wind \(.[6] | rnd)m/s \(.[0] | wd)" }),
+    ($f | min_by(.tempC) | select(. != null and .tempC <= $cold) | { k: "cold", t: .targetHour, x: "cold \(.tempC | rnd)° \(.targetHour | when($today))" }),
+    ($d[] | select(.[1] <= $cold) | { k: "cold", t: .[0], x: "cold \(.[1] | rnd)° \(.[0] | wd)" }),
+    # the cache has no snowfall: an hour that rounds to 0 degC or less turns its water into snow, as the facts call it
+    # snow, at the Open-Meteo ratio of 10 mm of water to 7 cm of snow
+    ([ $f[] | { targetHour, v: (if (.tempC | rnd) <= 0 then .precipMm * 0.7 else 0 end) } ]
+     | (peak(12) // { s: 0 }) as $a | (peak(24) // { s: 0 }) as $b
+     | if $a.s >= $snow12 then $a elif $b.s >= $snow24 then $b else empty end
+     | { k: "snow", t: .h, x: "snow \(.s | rnd)cm \(.h | when($today))" }),
+    ($d[] | select((.[5] // 0) >= $snow24) | { k: "snow", t: .[0], x: "snow \(.[5] | rnd)cm \(.[0] | wd)" }),
+    ($d[] | select(.[3] as $w | [56, 57, 66, 67] | index([$w])) | { k: "freeze", t: .[0], x: "frz rain \(.[0] | wd)" }),
+    # every other hour counts as rain; a day counts its water without the snow
+    ([ $f[] | { targetHour, v: (if (.tempC | rnd) > 0 then .precipMm else 0 end) } ] | peak(24) | select(. != null and .s >= $rain)
+     | { k: "rainfall", t: .h, x: "rain \(.s | rnd)mm \(.h | when($today))" }),
+    ($d[] | ((.[4] // 0) - (.[5] // 0) * 10 / 7) as $r | select($r >= $rain) | { k: "rainfall", t: .[0], x: "rain \($r | rnd)mm \(.[0] | wd)" }),
+    # ground frost: the daily mean Ts of the hours, or of tmin and tmax for a whole day
+    (if $spring then
+       ($c[0].hourly // [] | group_by(.targetHour[0:10])[] | min_by(.tempC) as $m
+        | select($m.tempC < 0 and (map(.tempC) | add / length) > 0 and (($m.targetHour | epoch) - $n0) > -3600)
+        | { k: "frost", t: $m.targetHour, x: "frost \($m.tempC | rnd)° \($m.targetHour | when($today))" }),
+       ($d[] | select(.[1] < 0 and (.[1] + .[2]) / 2 > 0) | { k: "frost", t: .[0], x: "frost \(.[1] | rnd)° \(.[0] | wd)" })
+     else empty end)
+  ]
+| reduce .[] as $w ({}; if has($w.k) then . else .[$w.k] = $w end)
+| [ .[] ] | sort_by(.t) | .[] | "\(.k)\t\(.x)"
 '
 
 ALERT_JQ='
@@ -125,22 +213,24 @@ def hhmm: .[11:16];
   | ([ $A[] as $a | $B[] | select(.targetHour == $a.targetHour) | { h: $a.targetHour, d: ($a.tempC - .tempC) } ]
      | max_by(.d | fabs)) as $dt
   | if   ($dr | fabs) >= $rain
-    then "rain\train turn \($dr | sign) mm by \($A[-1].targetHour | hhmm)"
+    then "rain\train turn \($dr | sign)mm by \($A[-1].targetHour | hhmm)"
     elif $dg >= $gust and $ga.windGustKmh >= $gustmin
-    then "gust\tgust turn \($ga.windGustKmh | rnd) km/h at \($ga.targetHour | hhmm)"
+    then "gust\tgust turn \($ga.windGustKmh / 3.6 | rnd)m/s \($ga.targetHour | hhmm)"
     elif $dt != null and ($dt.d | fabs) >= $temp
-    then "temp\ttemp turn \($dt.d | sign)°C at \($dt.h | hhmm)"
+    then "temp\ttemp turn \($dt.d | sign)° \($dt.h | hhmm)"
     else empty end
   end
 '
 
-# first line of the facts file is the build time, so a tick needs no stat(1)
+# first line of the facts file is the build time and the width of forecast3, so a tick needs no stat(1) and no
+# forecast3 run: its output only changes with its file, and fresh() rebuilds when that file changes
 rebuild() {
 	mkdir -p "${FACTS%/*}"
+	f3w=$("$F3" 2>/dev/null | vislen)
 	{
-		echo "$NOW"
-		[ -f "$CACHE" ] && jq -r --argjson now "$NOW" --argjson h "$HOURS" \
-			--argjson lat "$LAT" --argjson lon "$LON" "$FACTS_JQ" "$CACHE" 2>/dev/null
+		echo "$NOW ${f3w:-0}"
+		[ -f "$CACHE" ] && jq -r --argjson now "$NOW" --argjson h "$HOURS" --argjson lat "$LAT" --argjson lon "$LON" \
+			--argjson gf "$GUST_FACTOR" --argjson gmin "$FACT_GUST" "$FACTS_JQ" "$CACHE" 2>/dev/null
 	} > "$FACTS.tmp"
 	[ "$(wc -l < "$FACTS.tmp")" -gt 1 ] || echo 'weather: no data' >> "$FACTS.tmp"
 	mv "$FACTS.tmp" "$FACTS"
@@ -151,29 +241,46 @@ rebuild() {
 	# jq, ktory padl na urwanej linii logu (tail w trakcie zapisu), to nie to samo co
 	# policzone i puste: pusty log konczy sie kodem 0, urwana linia kodem 5. Tylko wynik
 	# policzony rusza pliki, inaczej zaackowane zjawisko zamigaloby od nowa po awarii.
-	if [ -f "$LOG" ] && tail -n 600 "$LOG" | jq -s -r --argjson now "$NOW" \
-		--argjson rain "$RAIN_TURN" --argjson gust "$GUST_TURN" \
-		--argjson gustmin "$GUST_MIN" --argjson temp "$TEMP_TURN" \
-		"$ALERT_JQ" > "$ALERT.tmp" 2>/dev/null
+	temps=$TEMPS
+	[ -f "$temps" ] || temps=/dev/null
+	if { [ ! -f "$CACHE" ] || jq -n -r --slurpfile c "$CACHE" --slurpfile t "$temps" --argjson now "$NOW" \
+			--argjson gust "$WARN_GUST" --argjson cold "$WARN_COLD" --argjson snow12 "$WARN_SNOW12" \
+			--argjson snow24 "$WARN_SNOW24" --argjson rain "$WARN_RAIN" --arg frost "$WARN_FROST" "$WARN_JQ"; } \
+			> "$ALERT.tmp" 2>/dev/null \
+		&& { [ ! -f "$LOG" ] || tail -n 600 "$LOG" | jq -s -r --argjson now "$NOW" \
+			--argjson rain "$RAIN_TURN" --argjson gust "$GUST_TURN" \
+			--argjson gustmin "$GUST_MIN" --argjson temp "$TEMP_TURN" \
+			"$ALERT_JQ"; } >> "$ALERT.tmp" 2>/dev/null
 	then
 		mv "$ALERT.tmp" "$ALERT"
-		# bez tego jeden ack uciszalby ten rodzaj alertu na zawsze
-		[ -s "$ALERT" ] || : > "$ACK"
+		# an ack lives as long as its alert, or one ack would silence that kind for good
+		if [ -f "$ACK" ]; then
+			awk -F'\t' 'FILENAME == ARGV[1] { on[$1]; next } $0 in on' "$ALERT" "$ACK" > "$ACK.tmp" && mv "$ACK.tmp" "$ACK"
+		fi
 	else
 		rm -f "$ALERT.tmp"
 	fi
 }
 
 fresh() {
-	built=0
-	[ -s "$FACTS" ] && read -r built < "$FACTS"
-	[ "$CACHE" -nt "$FACTS" ] || [ $(( NOW - built )) -ge "$REBUILD" ] && rebuild
-	:
+	built=0 f3w=
+	[ -s "$FACTS" ] && read -r built f3w < "$FACTS"
+	if [ -z "$f3w" ] || [ "$CACHE" -nt "$FACTS" ] || [ "$TEMPS" -nt "$FACTS" ] || [ $(( NOW - built )) -ge "$REBUILD" ]
+	then rebuild
+	fi
+}
+
+# the alert on show, the first one not clicked away: prints its field $1 (1 the kind, 2 the text)
+pending() {
+	ack=$ACK
+	[ -f "$ack" ] || ack=/dev/null
+	[ -s "$ALERT" ] && awk -F'\t' -v f="$1" 'FILENAME == ARGV[1] { a[$0]; next } !($1 in a) { print $f; exit }' "$ack" "$ALERT"
 }
 
 case ${1:-} in
 --ack)
-	[ -s "$ALERT" ] && { IFS='	' read -r id _ < "$ALERT"; printf '%s\n' "$id" > "$ACK"; }
+	id=$(pending 1)
+	[ -n "$id" ] && printf '%s\n' "$id" >> "$ACK"
 	pkill -RTMIN+15 dwmblocks 2>/dev/null
 	exit 0
 	;;
@@ -186,7 +293,8 @@ case ${1:-} in
 	;;
 --facts)
 	fresh
-	sed 1d "$FACTS" | tr -d '\001-\010'	# the notification shows plain text, not bar colour codes
+	# the notification shows plain text, not bar colour codes; warnings first
+	{ [ -f "$ALERT" ] && cut -f2 "$ALERT"; sed 1d "$FACTS"; } | tr -d '\001-\010'
 	exit 0
 	;;
 --test)
@@ -194,6 +302,13 @@ case ${1:-} in
 	t_dir=$(mktemp -d)
 	t_fail=0
 	trap 'rm -rf "$t_dir"' EXIT
+	# --ack and --turn signal the bar; a stub pkill keeps a test run off a running bar
+	mkdir "$t_dir/bin" && printf '#!/bin/sh\nexit 0\n' > "$t_dir/bin/pkill" && chmod +x "$t_dir/bin/pkill"
+	PATH=$t_dir/bin:$PATH
+	export PATH
+	"$F3" --test || t_fail=1
+
+	day() { LC_ALL=C date -d "@$(( T0 + $1 * 3600 ))" +%a; }	# $1 hours after T0, as the bar names the weekday
 
 	mkcache() {	# $1 rain hour offset (-1 none), $2 mm, $3 rain temp, $4 base temp, $5 gust, $6 prob, $7 cache age min, $8 gust hour (default: every hour)
 		i=0
@@ -209,6 +324,12 @@ case ${1:-} in
 		printf ']}\n'
 	}
 
+	mkhours() {	# $1 jq filter over 24 dry hours at 5 degC with 10 km/h gusts, from $2 (default T0)
+		jq -n --argjson t0 "${2:-$T0}" '{ fetchedAt: ($t0 * 1000), hourly: [ range(0; 24) | {
+			targetHour: (($t0 + . * 3600) | strflocaltime("%Y-%m-%dT%H:00")),
+			precipMm: 0, precipProb: 0, tempC: 5, windGustKmh: 10 } ] } | '"$1" > "$t_dir/cache.json"
+	}
+
 	mklog() {	# $1 mm in the older snapshot, $2 mm in the newest one
 		i=1
 		while [ $i -le 6 ]; do
@@ -219,11 +340,14 @@ case ${1:-} in
 		done
 	}
 
-	run() {	# $1 optional mode; T_NOW, T_DWELL, T_HOURS tune the call
+	mktemps() { printf '{"next3":%s}\n' "$1" > "$t_dir/temps.json"; }	# $1 the next3 list
+
+	run() {	# $1 optional mode; T_NOW, T_DWELL, T_HOURS, T_LOC, T_REBUILD tune the call
 		WEATHER_CACHE=$t_dir/cache.json WEATHER_LOG=$t_dir/log.jsonl \
-		WEATHER_FACTS=$t_dir/facts WEATHER_NOW=${T_NOW:-$T0} \
-		WEATHER_DWELL=${T_DWELL:-30} WEATHER_HOURS=${T_HOURS:-4} WEATHER_REBUILD=0 \
-		"$0" ${1:+"$1"} | tr -d '\001\003\005' > "$t_dir/out"
+		WEATHER_FACTS=$t_dir/facts WEATHER_NOW=${T_NOW:-$T0} FORECAST3_STATE=$t_dir/temps.json \
+		WEATHER_DWELL=${T_DWELL:-30} WEATHER_HOURS=${T_HOURS:-4} WEATHER_REBUILD=${T_REBUILD:-0} \
+		WEATHER_LOCATION=${T_LOC:-$t_dir/no-location} "$0" ${1:+"$1"} > "$t_dir/raw"
+		tr -d '\001-\011\013-\037' < "$t_dir/raw" > "$t_dir/out"
 	}
 
 	has() {	# $1 label, $2 how the wanted line starts
@@ -234,39 +358,64 @@ case ${1:-} in
 		printf 'FAIL %s — no "%s", got:\n%s\n' "$1" "$2" "$(cat "$t_dir/out")"
 	}
 
+	hasnt() {	# $1 label, $2 a text no line may hold
+		if grep -q -F -- "$2" "$t_dir/out"
+		then t_fail=1; printf 'FAIL %s — "%s" in:\n%s\n' "$1" "$2" "$(cat "$t_dir/out")"
+		else printf 'OK   %s\n' "$1"; fi
+	}
+
+	width() {	# $1 label: forecast3, 2 spaces and the last bar output take exactly WIDTH characters
+		n=$(printf '%s  %s' "$(FORECAST3_STATE=$t_dir/temps.json "$F3")" "$(cat "$t_dir/raw")" \
+			| jq -Rrs 'gsub("[\u0001-\u001f]"; "") | length')
+		if [ "$n" = "$WIDTH" ]; then printf 'OK   %s\n' "$1"
+		else t_fail=1; printf 'FAIL %s — %s characters, not %s\n' "$1" "$n" "$WIDTH"; fi
+	}
+
 	: > "$t_dir/log.jsonl"
+	mktemps '[]'
 	mkcache -1 0 0 15 10 10   > "$t_dir/cache.json"; run --facts
-	has 'brak deszczu'      'no rain in 4h 15°C'
-	has 'noc'               'night tlow '
-	has 'dzien'             'tomorrow tmax '
-	has 'wschod'            'sunrise in '
-	has 'zachod'            'sunset in '
+	has 'brak deszczu'      'no rain 4h 15°'
+	has 'noc'               'low 15° '
+	has 'dzien'             'high 15° '
+	has 'wschod'            'sunrise '
+	has 'zachod'            'sunset '
+	hasnt 'no feels above 0 degC' 'feels'
 	# Sun times are computed, not fetched, so one day is nailed down: 21.06.2026 in Olsztyn.
 	# Checked against Open-Meteo (04:07 / 21:12) and the NOAA spreadsheet (04:07 / 21:13);
 	# the almanac formula runs about a minute early. Reads the machine clock zone, as the bar does.
 	sol=$(date -d '2026-06-21 12:00' +%s)
 	printf '{"fetchedAt":%d,"hourly":[{"targetHour":"2026-06-21T12:00","precipMm":0,"precipProb":0,"tempC":20,"windGustKmh":10,"cloudPct":50}]}\n' \
 		"$(( sol * 1000 ))" > "$t_dir/cache.json"
-	rm -f "$t_dir/facts"; T_NOW=$sol run --facts; T_NOW=''
-	has 'wschod w przesilenie' 'sunrise in 16h at 04:06'
-	has 'zachod w przesilenie' 'sunset in 9h at 21:12'
+	rm -f "$t_dir/facts"; T_NOW=$sol run --facts
+	has 'wschod w przesilenie' 'sunrise 04:06'
+	has 'zachod w przesilenie' 'sunset 21:12'
+	# the point comes from the location file; 3 degrees east the sun rises 12 minutes sooner
+	echo '53.7784 23.4801' > "$t_dir/location"
+	rm -f "$t_dir/facts"; T_NOW=$sol T_LOC=$t_dir/location run --facts
+	has 'sunrise from the location file' 'sunrise 03:54'
+	echo '53,7784 23,4801' > "$t_dir/location"
+	rm -f "$t_dir/facts"; T_NOW=$sol T_LOC=$t_dir/location run --facts; T_NOW='' T_LOC=''
+	has 'a malformed location falls back' 'sunrise 04:06'
 	mkcache 2 1.2 16 15 10 10 > "$t_dir/cache.json"; run --facts
-	has 'deszcz w horyzoncie' 'rain in 2h 1.2 mm 15°C'
+	has 'deszcz w horyzoncie' 'rain in 2h 1.2mm 15°'
 	mkcache 0 1.2 15 15 10 10 > "$t_dir/cache.json"; run --facts
-	has 'deszcz teraz'      'rain now 1.2 mm 15°C'
+	has 'deszcz teraz'      'rain now 1.2mm 15°'
 	mkcache 2 1.2 -3 -1 10 10 > "$t_dir/cache.json"; run --facts
-	has 'snieg'             'snow in 2h 1.2 mm -1°C'
+	has 'snieg'             'snow in 2h 1.2mm -1°'
 	mkcache 2 5 16 15 10 10   > "$t_dir/cache.json"; run --facts
-	has 'ulewa'             'heavy rain in 2h 5 mm 15°C'
+	has 'ulewa'             'heavy rain in 2h 5mm 15°'
 	mkcache -1 0 0 15 55 10 0 2 > "$t_dir/cache.json"; run --facts
-	has 'porywy'            'gusts 55 km/h at 14:00'
+	has 'porywy'            'gust 15m/s 14:00'
 	# T0 to poludnie, wiec godzina 20 fixture'u wypada nazajutrz
 	mkcache -1 0 0 15 70 10 0 20 > "$t_dir/cache.json"; run --facts
-	has 'porywy nazajutrz'  'gusts 70 km/h tomorrow 08:00'
+	has 'porywy nazajutrz'  "gust 19m/s $(day 20) 08:00"
 	mkcache -1 0 0 15 10 80   > "$t_dir/cache.json"; run --facts
-	has 'szansa opadu'      'rain chance 80% at '
-	mkcache 12 1.2 16 15 10 10 > "$t_dir/cache.json"; T_HOURS=1 run --facts
-	has 'deszcz za horyzontem' 'no rain in 1h 15°C'
+	has 'szansa opadu'      'rain 80% '
+	mkcache 12 1.2 16 15 10 10 > "$t_dir/cache.json"; T_HOURS=1 run --facts; T_HOURS=''
+	has 'deszcz za horyzontem' 'no rain 1h 15°'
+	# -5 degC, 30 km/h gusts, so a 15 km/h wind: 13.12 - 3.1075 - 11.37 * 1.5423 - 1.9825 * 1.5423 = -10.58
+	mkhours '.hourly[] |= (.tempC = -5 | .windGustKmh = 30)'; run --facts
+	has 'feels from the wind chill' 'feels -11°'
 	mkcache -1 0 0 15 10 10 40 > "$t_dir/cache.json"; run --facts
 	has 'cache przeterminowany' 'weather '
 	rm -f "$t_dir/cache.json"; run --facts
@@ -282,26 +431,83 @@ $(cat "$t_dir/out")"
 	if [ "$(printf '%s\n' "$seen" | sort -u | wc -l)" -eq 3 ]
 	then printf 'OK   rotacja\n'
 	else t_fail=1; printf 'FAIL rotacja — %s\n' "$(printf '%s ' $seen)"; fi
+	T_NOW='' T_DWELL=''
+
+	# the section keeps its width whatever the days and the fact hold
+	run; width 'width, no daily forecast'
+	mktemps '[["2026-11-30",-5.5,-1.6,3],["2026-12-01",-5.3,-0.1,3],["2026-12-02",-5.7,0.9,3]]'
+	run; width 'width, old 4-field days'
+	mktemps '[["2026-07-14",18,31,95,24.6,0,17.2],["2026-07-15",16,27,80,6,0,8],["2026-07-16",15,26,51,1,null,5]]'
+	run; width 'width, 7-field days'
+	mkcache 2 5 16 15 10 10 > "$t_dir/cache.json"; rm -f "$t_dir/facts"; run
+	width 'width, a fact longer than the room'
+	has 'a long fact loses whole words' 'heavy rain in 2h '
+	rm -f "$t_dir/temps.json"; run; width 'width, no temps file'
+	# forecast3 is measured at rebuild only: a newer daily file, or a facts file without the width, forces one
+	mktemps '[]'; mkcache -1 0 0 15 10 10 > "$t_dir/cache.json"; rm -f "$t_dir/facts"; run
+	touch -d '1 minute ago' "$t_dir/facts" "$t_dir/cache.json"
+	mktemps '[["2026-07-14",18,31,95,24.6,0,17.2],["2026-07-15",16,27,80,6,0,8],["2026-07-16",15,26,51,1,null,5]]'
+	T_REBUILD=3600 run; T_REBUILD=''; width 'width follows a newer daily file'
+	printf '%s\nno rain 4h 15°\n' "$T0" > "$t_dir/facts"; touch -d '1 minute ago' "$t_dir/cache.json" "$t_dir/temps.json"
+	T_REBUILD=3600 run; T_REBUILD=''; width 'width after an old facts file'
+	mktemps '[]'
+
+	# IMGW level 1 warnings, each from the hourly cache and from the daily forecast
+	warn() {	# $1 label, $2 the wanted start of the bar line, $3 the test time (default T0); a warning blinks, so an odd second shows it plain
+		rm -f "$t_dir/facts" "$t_dir/facts.ack"; T_NOW=$(( ${3:-$T0} + 1 )) run; T_NOW=''; has "$1" "$2"
+	}
+	mkhours '.hourly[3].windGustKmh = 80'; warn 'strong wind, hourly' 'wind 22m/s 15:00'
+	mkhours '.'; mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",1,5,3,0,0,21]]"
+	warn 'strong wind, daily' "wind 21m/s $(day 24)"
+	mktemps '[]'; mkhours '.hourly[17].tempC = -17'; warn 'severe frost, hourly' "cold -17° $(day 17) 05:00"
+	mkhours '.'; mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",-16,-9,0,0,0,3]]"
+	warn 'severe frost, daily' "cold -16° $(day 24)"
+	# 6 hours of 3 mm at -2 degC: 18 mm of water, 12.6 cm of snow by 19:00
+	mktemps '[]'; mkhours '.hourly[] |= (.tempC = -2) | .hourly[2:8][].precipMm = 3'; warn 'heavy snow, hourly' 'snow 13cm 19:00'
+	mkhours '.'; mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",-3,-1,75,11,16,6]]"
+	warn 'heavy snow, daily' "snow 16cm $(day 24)"
+	mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",-2,1,66,2,0,6]]"
+	warn 'freezing rain, daily' "frz rain $(day 24)"
+	# 12 hours of 3 mm at 5 degC: 36 mm, the 24 h sum peaks at 01:00
+	mktemps '[]'; mkhours '.hourly[2:14][].precipMm = 3'; warn 'heavy rain, hourly' "rain 36mm $(day 13) 01:00"
+	mkhours '.'; mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",8,12,63,34,0,9]]"
+	warn 'heavy rain, daily' "rain 34mm $(day 24)"
+	# ground frost only in spring: 10.05.2026 is a Sunday
+	spring=$(date -d '2026-05-10 12:00' +%s)
+	mktemps '[]'; mkhours '.hourly[16].tempC = -2' "$spring"; warn 'ground frost, hourly' 'frost -2° Mon 04:00' "$spring"
+	mkhours '.' "$spring"; mktemps '[["2026-05-11",-2,9,1,0,0,3]]'; warn 'ground frost, daily' 'frost -2° Mon' "$spring"
+	mkhours '.'; mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",-2,9,1,0,0,3]]"
+	warn 'no ground frost out of spring' 'no rain 4h '
+	# 2 warnings: the soonest blinks first, a click moves on to the next one, the next click back to the facts
+	mkhours '.hourly[3].windGustKmh = 80'; mktemps "[[\"$(date -d "@$(( T0 + 86400 ))" +%F)\",-16,-9,0,0,0,3]]"
+	warn 'first of 2 warnings' 'wind 22m/s 15:00'
+	run; width 'width while a warning blinks'
+	ack() { WEATHER_FACTS=$t_dir/facts "$0" --ack; }
+	ack; T_NOW=$(( T0 + 1 )) run; T_NOW=''; has 'a click shows the next warning' "cold -16° $(day 24)"
+	ack; run
+	case $(cat "$t_dir/raw") in
+	*"$(printf '\003')"*) t_fail=1; printf 'FAIL a second click still blinks\n' ;;
+	*) printf 'OK   a second click goes back to the facts\n' ;;
+	esac
+	mktemps '[]'; mkhours '.'; rm -f "$t_dir/facts.ack"
 
 	# alert: skok opadu, miganie, kasowanie
+	mkcache -1 0 0 15 10 10 > "$t_dir/cache.json"
 	mklog 0 0.8 > "$t_dir/log.jsonl"
 	rm -f "$t_dir/facts"	# rotation ran the clock forward; force a rebuild
-	run; has 'alert opadu' 'rain turn +4.8 mm by '
-	WEATHER_CACHE=$t_dir/cache.json WEATHER_LOG=$t_dir/log.jsonl WEATHER_FACTS=$t_dir/facts \
-		WEATHER_NOW=$T0 WEATHER_REBUILD=0 "$0" > "$t_dir/raw"
+	run; has 'alert opadu' 'rain turn +4.8mm by '
 	case $(cat "$t_dir/raw") in
 	*"$(printf '\003')"*) printf 'OK   alert na czerwono\n' ;;
 	*) t_fail=1; printf 'FAIL alert bez koloru\n' ;;
 	esac
 	T_NOW=$((T0+1)) run
-	case $(WEATHER_CACHE=$t_dir/cache.json WEATHER_LOG=$t_dir/log.jsonl WEATHER_FACTS=$t_dir/facts \
-		WEATHER_NOW=$((T0+1)) WEATHER_REBUILD=0 "$0") in
+	case $(cat "$t_dir/raw") in
 	*"$(printf '\003')"*) t_fail=1; printf 'FAIL alert nie miga\n' ;;
 	*) printf 'OK   alert miga\n' ;;
 	esac
-	WEATHER_FACTS=$t_dir/facts "$0" --ack
+	ack
 	rm -f "$t_dir/facts"
-	run; has 'alert skasowany' 'no rain in 4h '
+	run; has 'alert skasowany' 'no rain 4h '
 
 	# alert znika -> ack tez, inaczej ten rodzaj milczalby juz zawsze
 	: > "$t_dir/log.jsonl"; rm -f "$t_dir/facts"; run
@@ -309,10 +515,10 @@ $(cat "$t_dir/out")"
 	then t_fail=1; printf 'FAIL ack przezyl alert\n'
 	else printf 'OK   ack znika z alertem\n'; fi
 	mklog 0 0.8 > "$t_dir/log.jsonl"; rm -f "$t_dir/facts"
-	run; has 'alert wraca po nawrocie' 'rain turn +4.8 mm by '
+	run; has 'alert wraca po nawrocie' 'rain turn +4.8mm by '
 
 	# urwana linia w logu (tail zlapal zapis loggera w polowie) nie moze ruszyc acku
-	WEATHER_FACTS=$t_dir/facts "$0" --ack
+	ack
 	printf '{"fetchedAt":1787,"targ' >> "$t_dir/log.jsonl"
 	rm -f "$t_dir/facts"; run
 	if [ -s "$t_dir/facts.ack" ]
@@ -339,19 +545,19 @@ esac
 
 fresh
 
-if [ -s "$ALERT" ]; then
-	IFS='	' read -r id txt < "$ALERT"
-	ack=''
-	[ -f "$ACK" ] && read -r ack < "$ACK"
-	if [ "$id" != "$ack" ]; then
-		txt=$(printf '%s\n' "$txt" | pad)
-		# same width in both phases, so the bar does not jump while it blinks
-		if [ $(( NOW % 2 )) -eq 0 ]; then printf '\003%s\001\n' "$txt"; else printf '%s\n' "$txt"; fi
-		exit 0
-	fi
+txt=$(pending 2)
+if [ -n "$txt" ]; then
+	txt=$(printf '%s\n' "$txt" | fit)
+	# same width in both phases, so the bar does not jump while it blinks
+	if [ $(( NOW % 2 )) -eq 0 ]; then printf '\003%s\001\n' "$txt"; else printf '%s\n' "$txt"; fi
+	exit 0
 fi
 
 spin_t0=0 spin_off=0
 [ -s "$SPIN" ] && read -r spin_t0 spin_off < "$SPIN"
-awk -v t="$(( spin_off + (NOW - spin_t0) / DWELL ))" \
-	'NR > 1 { a[++n] = $0 } END { if (n) print a[(t % n + n) % n + 1] }' "$FACTS" | pad
+alert=$ALERT
+[ -f "$alert" ] || alert=/dev/null
+# an alert clicked away stays in the rotation as a plain fact
+awk -F'\t' -v t="$(( spin_off + (NOW - spin_t0) / DWELL ))" '
+	FILENAME == ARGV[1] { if (FNR > 1) a[++n] = $0; next } { a[++n] = $2 }
+	END { if (n) print a[(t % n + n) % n + 1] }' "$FACTS" "$alert" | fit
