@@ -2,25 +2,33 @@
 """Power cost for the house and the campsite behind one Energa meter (G12w).
 Energa "Moj Licznik" measures both; a SUPLA meter measures the campsite, and the
 house is the difference. For each site: kWh and zl today, this week, this month,
-this year, a weather-driven forecast for the next 7 and 30 days, and how far each
-day strayed from the forecast made the day before. The weather block on the dwm
-bar rotates the `energy facts` lines with its own.
+this year, a forecast for the next 7 and 30 days with its 80 % band (the method the
+backtest finds best), and how far the last 1, 7 and 30 days strayed from the
+forecast made the day before. The power block on the dwm bar (`energy bar`) shows
+the `energy facts` lines one at a time.
 
   energy fetch    pull Energa, SUPLA and temperatures (run hourly by ~/.local/sv/energy)
   energy report   full breakdown in the terminal, no network
   energy facts    bar lines, no network
+  energy backtest compare the forecast methods walk-forward, keep the best per horizon, no network
+  energy reading KWH [YYYY-MM-DD HH:MM]   one photo of szkutnik's analog meter
+  energy season start|end YYYY-MM-DD     a guest season begins / its last guest leaves; outside the guest
+                                         periods szkutnik = campsite
   energy --test   offline self-check
 
 Login: ~/.config/energa/credentials (line 1 e-mail, line 2 password) and
 ~/.config/supla/token (read-only personal token), both mode 600.
 """
 import base64
+import bisect
 import calendar
+import functools
 import http.cookiejar
 import json
 import math
 import os
 import re
+import statistics
 import sys
 import time
 import urllib.parse
@@ -34,14 +42,17 @@ STATE = os.environ.get("ENERGY_STATE", os.path.join(HOME, ".local/state/energy")
 PORTAL = "https://mojlicznik.energa-operator.pl"
 # The portal answers anything that is not a known browser with an ErrorTabs page.
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-LAT, LON = 53.7784, 20.4801  # Olsztyn, same point as the weather block
+LAT, LON = 53.7784, 20.4801  # Olsztyn city centre: the fallback when LOCATION is missing or unreadable
+LOCATION = os.path.join(HOME, ".config/dwm-bar/location")  # one line "lat lon"; the real point stays out of this public repo
+WEATHER_MODEL = os.path.join(HOME, ".config/dwm-bar/weather-model")  # optional, one line: an Open-Meteo model name
 SITES = ("all", "house", "camp", "szkutnik")  # all = house + camp (Energa); szkutnik is a tenant inside camp
 LABEL = {"all": "RAZEM (dom + kemping)", "house": "DOM", "camp": "KEMPING (cały, z szkutnikiem)",
          "szkutnik": "SZKUTNIK (lokator, licznik analogowy w kempingu)"}
 TENANT = "szkutnik.json"  # manual readings of the tenant's analog meter behind SUPLA: [[ISO minute, kWh], ...]
+SEASON = "season.json"  # {"start": [days a guest season began], "end": [days its last guest left]}; see guests()
 
-# Gross PLN, VAT 23 % included, checked against invoice FES/00016 (20.08-19.10.2026): recomputed 1950.10 zl
-# against 1950.08 zl billed. The owner's contract prices energy below the standard price list and has no
+# Gross PLN, VAT 23 % included, copied from an Energa invoice; `energy report` recomputes the newest invoice
+# in invoices.json with them. The owner's contract prices energy below the standard price list and has no
 # trade fee. Distribution: Energa-Operator 2026 rates, G12w, 3 phases.
 # ponytail: hand-copied rates; when an invoice shows new prices, update these lines and rerun the check.
 ENERGY = (0.7512, 0.4908)        # zone 1 (day), zone 2 (night), zl/kWh: 0.6107 and 0.3990 net on the invoice
@@ -51,6 +62,14 @@ MONTHLY = {"abonamentowa (zdalny odczyt, okres 2 m-ce)": 0.86, "stała sieciowa 
 ZONE_PRICE = tuple(e + n + sum(PER_KWH.values()) for e, n in zip(ENERGY, NETWORK))
 
 HDD_BASE = 15.5  # degC; heating degree day = max(0, base - mean temperature)
+# Forecast methods, compared walk-forward by `energy backtest`; each horizon uses the one with the least MAE.
+METHODS = ("M1", "M2", "M3", "M4")
+METHOD_NAME = {"M1": "stopniodni, regresja z 365 dób", "M2": "średnia z 28 dób, dni robocze i wolne osobno",
+               "M3": "mediana tego dnia tygodnia z 8 tygodni", "M4": "M2 z poprawką na temperaturę (nachylenie z M1)",
+               "H+C": "licznik = prognoza domu + prognoza kempingu, każda swoją metodą (tylko dla all)"}
+HORIZONS = (1, 7, 30)  # days: the next day, the sums of the next 7 and 30 days
+SUM = "H+C"  # the meter's forecast: house + campsite, each by its own pick
+BACKTEST = "backtest.json"  # {"made": day, "sites": {site: summarize()}}, refreshed by `energy fetch` once a day
 FIXED_HOLIDAYS = {(1, 1), (1, 6), (5, 1), (5, 3), (8, 15), (11, 1), (11, 11), (12, 24), (12, 25), (12, 26)}
 
 
@@ -74,9 +93,22 @@ def day_cost(z1, z2, d, year_kwh, share=1.0):
     return z1 * ZONE_PRICE[0] + z2 * ZONE_PRICE[1] + share * fixed_per_day(d, year_kwh)
 
 
+@functools.lru_cache
+def easter(y):
+    """Gregorian Easter Sunday (Meeus/Jones/Butcher)."""
+    a, b, c = y % 19, y // 100, y % 100
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    l = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(y, month, day + 1)
+
+
+@functools.lru_cache(maxsize=None)
 def free_day(d):
-    # ponytail: moving holidays (Easter Monday, Corpus Christi) count as working days here
-    return d.weekday() >= 5 or (d.month, d.day) in FIXED_HOLIDAYS
+    """Saturday, Sunday or a public holiday: the whole day is G12w zone 2."""
+    e = easter(d.year)
+    return d.weekday() >= 5 or (d.month, d.day) in FIXED_HOLIDAYS or d in (e + timedelta(days=1), e + timedelta(days=60))
 
 
 def zone(dt):
@@ -208,7 +240,7 @@ def supla_get(api, token, path):
 def camp_days(logs, cutoff):
     """Logs (ascending, counters in 0.01 Wh) -> {day: [zone1 kWh, zone2 kWh, minutes covered]}.
     Each phase counts forward plus reverse energy: the phase 1 current transformer is mounted
-    backwards (it "exports" 0.7 kWh an hour at night), and the campsite has no PV to export."""
+    backwards (it "exports" through the night), and the campsite has no PV to export."""
     # ponytail: fae+rae is wrong the day the campsite gets PV; then count fae only and fix the CT
     keys = [f"phase{p}_{k}" for p in (1, 2, 3) for k in ("fae", "rae")]
     out = {}
@@ -270,21 +302,61 @@ def open_meteo(url, raw=False):
     return d if raw else {t: v for t, v in zip(d["time"], d["temperature_2m_mean"]) if v is not None}
 
 
+def location():
+    """(lat, lon) from LOCATION, else the Olsztyn fallback."""
+    try:
+        with open(LOCATION) as f:
+            lat, lon = map(float, f.read().split()[:2])
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon
+    except (OSError, ValueError):
+        pass
+    return LAT, LON
+
+
+def weather_model():
+    """Open-Meteo model named on the one line of WEATHER_MODEL, or None for the API's default (best_match)."""
+    try:
+        with open(WEATHER_MODEL) as f:
+            name = f.read().strip()
+    except OSError:
+        return None
+    if re.fullmatch(r"[a-z0-9_]{1,64}", name):
+        return name
+    print(f"energy: {WEATHER_MODEL} holds no model name, using the default", file=sys.stderr)
+    return None
+
+
 def fetch_temps(today):
     st = load("temps.json", {"t": {}})
-    q = f"latitude={LAT}&longitude={LON}&daily=temperature_2m_mean&timezone=Europe%2FWarsaw"
+    lat, lon = location()
+    q = f"latitude={lat}&longitude={lon}&daily=temperature_2m_mean&timezone=Europe%2FWarsaw"
     if time.time() - st.get("archive_at", 0) >= 86400:
         start = date(today.year - 5, today.month, 1)
         st["t"].update(open_meteo(f"https://archive-api.open-meteo.com/v1/archive?{q}"
                                   f"&start_date={start}&end_date={today - timedelta(days=6)}"))
         st["archive_at"] = time.time()
-    q3 = q.replace("daily=temperature_2m_mean", "daily=temperature_2m_mean,temperature_2m_min,temperature_2m_max,weather_code")
-    d = open_meteo(f"https://api.open-meteo.com/v1/forecast?{q3}&past_days=14&forecast_days=16", raw=True)
+    q3 = q.replace("daily=temperature_2m_mean", "daily=temperature_2m_mean,temperature_2m_min,temperature_2m_max,weather_code,"
+                   "precipitation_sum,snowfall_sum,wind_gusts_10m_max&wind_speed_unit=ms")
+    url = f"https://api.open-meteo.com/v1/forecast?{q3}&past_days=14&forecast_days=16"
+    name = weather_model()
+    try:
+        d = open_meteo(url + (f"&models={name}" if name else ""), raw=True)
+    except urllib.request.HTTPError as e:
+        if not name:
+            raise
+        print(f"energy: Open-Meteo refused model {name!r} (HTTP {e.code}), using its default", file=sys.stderr)
+        name, d = None, open_meteo(url, raw=True)
     st["t"].update({k: v for k, v in zip(d["time"], d["temperature_2m_mean"]) if v is not None})
-    # the next 3 days for the `forecast3` block: [day, min, max, WMO weather code]
-    st["next3"] = [[k, lo, hi, c] for k, lo, hi, c in zip(d["time"], d["temperature_2m_min"], d["temperature_2m_max"], d["weather_code"])
-                   if k > today.isoformat()][:3]
-    st["forecast_to"] = (today + timedelta(days=15)).isoformat()
+    # The next 3 days for the `forecast3` block: [day, min degC, max degC, WMO weather code, precipitation mm,
+    # snowfall cm, strongest gust m/s]; null where the source has no value.
+    col = lambda k: d.get(k) or [None] * len(d["time"])
+    st["next3"] = [list(x) for x in zip(d["time"], *map(col, ("temperature_2m_min", "temperature_2m_max", "weather_code",
+                                                              "precipitation_sum", "snowfall_sum", "wind_gusts_10m_max")))
+                   if x[0] > today.isoformat()][:3]
+    st["model"] = name or "best_match"
+    known = [k for k, v in zip(d["time"], d["temperature_2m_mean"]) if v is not None]
+    st["forecast_to"] = max(known, default=today.isoformat())  # a short-range source ends before 16 days
     return st
 
 
@@ -303,7 +375,10 @@ def fetch():
             save(name, job())
         except (OSError, RuntimeError, ValueError, KeyError, IndexError) as e:
             print(f"energy: {name} not refreshed: {e}", file=sys.stderr)
-    model = compute(today)
+    fresh = load(BACKTEST, {}).get("made") != today.isoformat()
+    model = compute(today, fresh=fresh)
+    if fresh:
+        save(BACKTEST, {"made": today.isoformat(), "sites": model["backtest"]})
     log = os.path.join(STATE, "forecasts.jsonl")
     done = made_today(log, today)
     with open(log, "a") as f:
@@ -377,29 +452,337 @@ def add_reading(args):
     print(f"szkutnik: {len(r)} reading(s), last {r[-1][1]} kWh at {r[-1][0]}")
 
 
-def split(meter, camp, tenant=None):
+def seasons():
+    """(starts, ends) from SEASON: the days a guest season began and the days its last guest left."""
+    st = load(SEASON, {})
+    out = []
+    for k in ("start", "end"):
+        v = st.get(k) or []
+        try:
+            out.append(tuple(sorted(date.fromisoformat(x) for x in ([v] if isinstance(v, str) else v))))
+        except (TypeError, ValueError):
+            out.append(())  # a hand-edited file: no marks rather than wrong ones
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=None)
+def guests(d, sz):
+    """Campsite guests stay on day d: the last mark on or before d is a start or, before every mark, the first
+    mark is an end. No marks at all: one regime, szkutnik by his readings."""
+    marks = [(x, k) for k, xs in (("start", sz[0]), ("end", sz[1])) for x in xs]
+    past = [m for m in marks if m[0] <= d]
+    return max(past)[1] == "start" if past else not marks or min(marks)[1] == "end"
+
+
+def guest_periods(sz):
+    """[(first day or None, day the last guest left or None)] of the guest periods."""
+    marks = sorted([(x, "start") for x in sz[0]] + [(x, "end") for x in sz[1]])
+    out, inside, first = [], bool(marks) and marks[0][1] == "end", None
+    for d, k in marks:
+        if k == "start" and not inside:
+            inside, first = True, d
+        elif k == "end" and inside:
+            inside = False
+            out.append((first, d))
+    return out + [(first, None)] if inside else out
+
+
+def set_season(args):
+    """energy season start|end YYYY-MM-DD: the first day of a guest season, or the day its last guest left."""
+    try:
+        if args[0] not in ("start", "end"):
+            raise ValueError
+        day = date.fromisoformat(args[1]).isoformat()
+    except (IndexError, ValueError):
+        sys.exit("usage: energy season start|end YYYY-MM-DD")
+    starts, ends = ([x.isoformat() for x in xs] for xs in seasons())
+    mine, other = (starts, ends) if args[0] == "start" else (ends, starts)
+    mine[:] = sorted(set(mine) | {day})
+    other[:] = [x for x in other if x != day]  # one day is a start or an end, not both
+    save(SEASON, {"start": starts, "end": ends})
+    for a, b in guest_periods(seasons()):
+        print(f"guests {a or '…'} – {b or '…'}" + ("" if b is None else " (szkutnik = campsite from that day)"))
+
+
+def camp_until(day, c, until):
+    """Campsite kWh of `day` (c = [z1, z2, ...]) before the moment `until`, each zone spread evenly over its minutes."""
+    # ponytail: SUPLA is kept as day totals; keep its 10-minute logs if a reading ever needs the exact hour
+    t0 = datetime.combine(day, datetime.min.time())
+    total, before = [0, 0], [0, 0]
+    for i in range(1440):
+        t = t0 + timedelta(minutes=i)
+        total[zone(t) - 1] += 1
+        before[zone(t) - 1] += t < until
+    return sum(c[z] * before[z] / total[z] for z in (0, 1) if total[z])
+
+
+def supla_between(cdays, t0, t1):
+    """SUPLA kWh from moment t0 to moment t1 (camp_until() inside the edge days), or None if a day is missing."""
+    days = [t0.date() + timedelta(days=i) for i in range((t1.date() - t0.date()).days + 1)]
+    if not all(d in cdays for d in days):
+        return None
+    c0, c1 = cdays[t0.date()], cdays[t1.date()]
+    return (sum(cdays[d][0] + cdays[d][1] for d in days) - camp_until(t0.date(), c0, t0)
+            - (c1[0] + c1[1] - camp_until(t1.date(), c1, t1)))
+
+
+def season_readings(readings, cdays, sz):
+    """Outside the guest periods szkutnik = camp. A reading interval across one season mark gets his meter
+    at the mark: at an end, the later reading minus SUPLA since the end; at a start, the earlier reading plus
+    SUPLA until the start. An interval wholly outside the guest periods checks that rule: the analog meter
+    should have counted what SUPLA did. Returns (readings with the computed ones, notes)."""
+    used, notes = list(readings), []
+    for (ta, a), (tb, b) in zip(readings, readings[1:]):
+        t0, t1 = datetime.fromisoformat(ta), datetime.fromisoformat(tb)
+        cross = [(x, k) for k, xs in (("start", sz[0]), ("end", sz[1])) for x in xs
+                 if t0 < datetime.combine(x, datetime.min.time()) < t1]
+        if not cross and not guests(t0.date(), sz):
+            notes.append({"kind": "check", "from": [ta, a], "to": [tb, b], "supla": supla_between(cdays, t0, t1)})
+        if len(cross) != 1:
+            continue  # ponytail: an interval across two marks would need the split between them; read once a season
+        x, k = cross[0]
+        e = datetime.combine(x, datetime.min.time())
+        s = supla_between(cdays, e, t1) if k == "end" else supla_between(cdays, t0, e)
+        if s is not None:  # may run backwards: shown, not hidden
+            at = [e.isoformat(timespec="minutes"), b - s if k == "end" else a + s]
+            used.append(at)
+            notes.append({"kind": k, "from": [ta, a], "to": [tb, b], "at": at, "supla": s})
+    return sorted(used), notes
+
+
+def day_minutes(d):
+    """1440, or 1380 and 1500 on the days the clocks change (local time, as SUPLA's timestamps)."""
+    return round((time.mktime((d + timedelta(days=1)).timetuple()) - time.mktime(d.timetuple())) / 60)
+
+
+def supla_full(d, minutes):
+    """SUPLA covered day d well enough to count it whole: at most 30 of its minutes missing."""
+    return minutes >= day_minutes(d) - 30
+
+
+def split(meter, camp, tenant=None, sz=None):
     """Meter days and campsite days -> {site: {day: [z1, z2, complete, share of fixed]}}.
-    The house is the meter minus the campsite, per zone, never below zero."""
+    The house is the meter minus the campsite, per zone, never below zero. Outside the guest periods of the
+    season marks `sz` szkutnik is the whole campsite; inside them he is his analog readings (`tenant`)."""
     sites = {s: {} for s in SITES}
     for d, (e1, e2, cplt) in meter.items():
         c = camp.get(d)
         c1, c2 = (c[0], c[1]) if c else (0.0, 0.0)
+        # The meter caps each campsite zone: a SUPLA outage spreads evenly over its hours and can put more
+        # in one zone than the whole meter saw there; the excess belongs to the other zone.
+        if c1 > e1:
+            c1, c2 = e1, c2 + c1 - e1
+        elif c2 > e2:
+            c1, c2 = c1 + c2 - e2, e2
         h1, h2 = max(0.0, e1 - c1), max(0.0, e2 - c2)
-        ok = cplt and c is not None and c[2] >= 1410  # SUPLA covered at least 23.5 h
+        ok = cplt and c is not None and supla_full(d, c[2])
         tot = h1 + h2 + c1 + c2
         sites["all"][d] = [e1, e2, cplt, 1.0]
         sites["house"][d] = [h1, h2, ok, (h1 + h2) / tot if tot else 1.0]
         sites["camp"][d] = [c1, c2, ok, (c1 + c2) / tot if tot else 0.0]
         t = (tenant or {}).get(d)
-        if t:  # the analog meter has no zones: it takes the campsite's zone mix of that day
+        if sz and not guests(d, sz):
+            sites["szkutnik"][d] = list(sites["camp"][d])
+        elif t:  # the analog meter has no zones: it takes the campsite's zone mix of that day
             s2 = c2 / (c1 + c2) if c1 + c2 else 0.5
-            k = min(t[0], c1 + c2)  # never above the campsite meter it hangs behind (readings run later than SUPLA)
+            k = t[0]  # may exceed the campsite on a day: tenant_over() lists those days instead of hiding them
             sites["szkutnik"][d] = [k * (1 - s2), k * s2, ok and t[1], k / tot if tot else 0.0]
     return sites
 
 
-def site_model(today, days, t, temps, year_kwh, forecasts):
-    """days: {date: [z1, z2, complete, fixed share]} for one site."""
+def tenant_over(sites):
+    """Days where szkutnik, who hangs behind the SUPLA meter, used more than the whole campsite: [(day, kWh, camp kWh)]."""
+    out = []
+    for d, v in sorted(sites["szkutnik"].items()):
+        c = sites["camp"].get(d)
+        if c and v[0] + v[1] > c[0] + c[1] + 0.005:
+            out.append((d, round(v[0] + v[1], 2), round(c[0] + c[1], 2)))
+    return out
+
+
+def climate_fn(t):
+    """(day, year) -> mean temperature of the same calendar days (+-3) in the years before `year`, or None."""
+    by, memo = {}, {}
+    for k, v in t.items():
+        by.setdefault((k.month, k.day), []).append((k.year, v))
+
+    def clim(d, year):
+        if (d.month, d.day, year) not in memo:
+            near = (d + timedelta(days=i) for i in range(-3, 4))
+            vals = [v for x in near for y, v in by.get((x.month, x.day), ()) if y < year]
+            memo[d.month, d.day, year] = sum(vals) / len(vals) if vals else None
+        return memo[d.month, d.day, year]
+    return clim
+
+
+def complete_rows(days, t):
+    """[(day, kWh, degree days or None)] of the complete days, ascending: what methods() learns from."""
+    return [(d, v[0] + v[1], hdd(t[d]) if d in t else None) for d, v in sorted(days.items()) if v[2]]
+
+
+def methods(rows, origin, targets, temp, sep):
+    """kWh of each target day by M1..M4 ({method: {day: kWh}}) from the complete_rows() of the 365
+    days before `origin`, or None without a complete day in the last 28. temp(d): the temperature a
+    forecast made at `origin` uses for day d; sep(d): the period (campsite with or without guests) whose
+    days the history keeps when it has any."""
+    rows = rows[bisect.bisect_left(rows, origin - timedelta(days=365), key=lambda r: r[0]):
+                bisect.bisect_left(rows, origin, key=lambda r: r[0])]
+    near = [r for r in rows if r[0] >= origin - timedelta(days=28)]
+    if not near:
+        return None
+    out, per = {m: {} for m in METHODS}, {}
+    for d in targets:
+        p = sep(d)
+        if p not in per:
+            same = rows if p is None else [r for r in rows if sep(r[0]) == p] or rows
+            hot = [r for r in same if r[2] is not None]
+            if len(hot) < 30:
+                hot = [r for r in rows if r[2] is not None]
+            ab = fit([r[2] for r in hot], [r[1] for r in hot])[:2] if len(hot) >= 30 else None
+            n28 = [r for r in same if r[0] >= origin - timedelta(days=28)] or near
+            g2 = {}
+            for free in (True, False):
+                g = [r for r in n28 if free_day(r[0]) == free] or n28
+                gt = [r[2] for r in g if r[2] is not None]
+                g2[free] = (sum(r[1] for r in g) / len(g), sum(gt) / len(gt) if gt else None)
+            g3 = {}
+            for r in same:
+                if r[0] >= origin - timedelta(days=56):
+                    g3.setdefault(r[0].weekday(), []).append(r[1])
+            per[p] = ab, g2, {wd: statistics.median(v) for wd, v in g3.items()}
+        ab, g2, g3 = per[p]
+        m2, h2 = g2[free_day(d)]
+        x = temp(d)
+        out["M2"][d] = m2
+        out["M3"][d] = g3.get(d.weekday(), m2)
+        # without a fit or a temperature M1 and M4 fall back to M2, in the backtest as on the bar
+        out["M1"][d] = max(0.0, ab[0] + ab[1] * hdd(x)) if ab and x is not None else m2
+        out["M4"][d] = max(0.0, m2 + ab[1] * (hdd(x) - h2)) if ab and x is not None and h2 is not None else m2
+    return out
+
+
+def forecasts_at(days, t, sep):
+    """Walk-forward from day 28 of the data: at each origin T every method forecasts T+1..T+30 from the
+    complete days before T, as the bar does just after midnight; T+1..T+15 get the actual temperature (a
+    perfect weather forecast), later days the climate. {T: {method: [kWh of T+1..T+30]}}."""
+    out = {}
+    if not days:
+        return out
+    clim, last, rows = climate_fn(t), max(days), complete_rows(days, t)
+    T = min(days) + timedelta(days=28)
+    while T < last:
+        targets = [T + timedelta(days=i) for i in range(1, 31)]
+        f = methods(rows, T, targets, lambda d: t.get(d) if d <= T + timedelta(days=15)
+                    else clim(d, (T - timedelta(days=300)).year), sep)
+        if f:
+            out[T] = {m: [f[m][d] for d in targets] for m in f}
+        T += timedelta(days=1)
+    return out
+
+
+def window_errors(days, preds):
+    """{key: {horizon: [(T, actual - forecast)]}} of the next day and the 7- and 30-day sums of `preds`
+    ({T: {key: [kWh of T+1..T+30]}}). A window counts when its first and last days are complete:
+    camp_days() spreads an outage over the days it spans, so an outage inside the window keeps the sum
+    exact, and one across an edge leaves that edge day incomplete."""
+    errs = {k: {h: [] for h in HORIZONS} for k in next(iter(preds.values()), METHODS)}
+    for T, p in sorted(preds.items()):
+        for h in HORIZONS:
+            win = [T + timedelta(days=i) for i in range(1, h + 1)]
+            if all(d in days for d in win) and days[win[0]][2] and days[win[-1]][2]:
+                act = sum(days[d][0] + days[d][1] for d in win)
+                for k, v in p.items():
+                    errs[k][h].append((T, act - sum(v[:h])))
+    return errs
+
+
+def backtest(days, t, sep):
+    return window_errors(days, forecasts_at(days, t, sep))
+
+
+def bands(errs):
+    """Empirical error quantiles at 2.5, 10, 90 and 97.5 %."""
+    q = statistics.quantiles(errs, n=40, method="inclusive")
+    return [q[0], q[3], q[35], q[38]]
+
+
+def summarize(errs, pick=None):
+    """Per horizon: MAE of every method and the one with the least (M2 below 30 errors), unless `pick` is
+    forced; for the 7- and 30-day sums the error quantiles of the picked method and the coverage of bands
+    built, origin by origin, only from the errors already known then (a window closes before the next
+    origin may use it)."""
+    res = {"n": {}, "mae": {m: {} for m in errs}, "pick": {}, "q": {}, "cover": {}}
+    for h in HORIZONS:
+        k, n = str(h), len(next(iter(errs.values()))[h])
+        res["n"][k] = n
+        for m in errs:
+            res["mae"][m][k] = sum(abs(e) for _, e in errs[m][h]) / n if n else None
+        res["pick"][k] = pick or (min(METHODS, key=lambda m: res["mae"][m][k]) if n >= 30 else "M2")
+        pairs = errs[res["pick"][k]][h]
+        if h == 1 or n < 30:
+            continue
+        res["q"][k] = bands([e for _, e in pairs])
+        known, j, hit = [], 0, [0, 0, 0]
+        for T, e in pairs:
+            while pairs[j][0] + timedelta(days=h) < T:
+                known.append(pairs[j][1])
+                j += 1
+            if len(known) >= 30:
+                q = bands(known)
+                hit = [hit[0] + 1, hit[1] + (q[1] <= e <= q[2]), hit[2] + (q[0] <= e <= q[3])]
+        res["cover"][k] = [hit[1] / hit[0], hit[2] / hit[0], hit[0]] if hit[0] else None
+    return res
+
+
+def sep_for(site, sz):
+    """The campsite and szkutnik live differently with and without guests; the season marks split them."""
+    return (lambda d: guests(d, sz)) if any(sz) and site in ("camp", "szkutnik") else (lambda d: None)
+
+
+def run_backtest(sites, t, sz):
+    """summarize() per site. all = house + camp (the owner's definition), so its forecast is their sum, day
+    by day, each with its own pick per horizon; its errors are that sum's against the meter, next to the
+    meter's own methods on the same origins for comparison."""
+    preds = {s: forecasts_at(sites[s], t, sep_for(s, sz)) for s in SITES}
+    res = {s: summarize(window_errors(sites[s], preds[s])) for s in ("house", "camp", "szkutnik")}
+    common = [T for T in preds["all"] if T in preds["house"] and T in preds["camp"]]
+    pk = lambda s, T, k: preds[s][T][res[s]["pick"][k]]
+    sums = window_errors(sites["all"], {T: {k: [a + b for a, b in zip(pk("house", T, k), pk("camp", T, k))]
+                                            for k in res["house"]["pick"]} for T in common})
+    errs = window_errors(sites["all"], {T: preds["all"][T] for T in common})
+    errs[SUM] = {h: sums[str(h)][h] for h in HORIZONS}
+    res["all"] = summarize(errs, pick=SUM)
+    return res
+
+
+def with_band(x, q):
+    """A horizon {kwh, zl, fixed} gets its 80 % and 95 % bands from the error quantiles q (kWh); zł move at
+    the horizon's energy price, the fixed charges stay."""
+    x.update(band_kwh=None, band_zl=None)
+    if q:
+        kwh, zl = x["kwh"], x["zl"]
+        price = (zl - x["fixed"]) / kwh if kwh else ZONE_PRICE[0]
+        lo95, lo80, hi80, hi95 = (max(0.0, kwh + e) for e in q)
+        x.update(kwh80=(lo80, hi80), kwh95=(lo95, hi95), zl80=(zl + (lo80 - kwh) * price, zl + (hi80 - kwh) * price),
+                 zl95=(zl + (lo95 - kwh) * price, zl + (hi95 - kwh) * price),
+                 band_kwh=(hi95 - lo95) / 2, band_zl=(hi95 - lo95) / 2 * price)
+    return x
+
+
+def combine(h, c, chosen):
+    """all = house + camp: their forecasts summed day by day and per horizon, bands from that sum's errors."""
+    if not (h and c):  # ponytail: SUPLA down for 28 days leaves the meter without a forecast; then use its own methods
+        return None
+    f = {"days": {d: v + c["days"][d] for d, v in h["days"].items()}, "temps": h["temps"], "source": h["source"],
+         "pick": {k: f"{h['pick'][k]}+{c['pick'][k]}" for k in h["pick"]}}
+    for n in (7, 30):
+        f[f"{n}d"] = with_band({k: h[f"{n}d"][k] + c[f"{n}d"][k] for k in ("kwh", "zl", "fixed")}, chosen["q"].get(str(n)))
+    return f
+
+
+def site_model(today, days, t, temps, year_kwh, forecasts, chosen, sep):
+    """days: {date: [z1, z2, complete, fixed share]} for one site; chosen: its summarize() result, or None
+    for no forecast of its own (all: compute() sums the house and the campsite)."""
     out = {}
     starts = {"today": today, "week": today - timedelta(days=today.weekday()),
               "month": today.replace(day=1), "year": today.replace(month=1, day=1)}
@@ -431,33 +814,21 @@ def site_model(today, days, t, temps, year_kwh, forecasts):
         s = share2[free_day(d)]
         return kwh * ((1 - s) * ZONE_PRICE[0] + s * ZONE_PRICE[1]) + fixed_share * fixed_per_day(d, year_kwh)
 
-    def climate(d):
-        # mean temperature of the same calendar days (+-3) in the archive years
-        vals = [v for k, v in t.items() if k < today - timedelta(days=300)
-                and abs((date(2001, k.month, min(k.day, 28)) - date(2001, d.month, min(d.day, 28))).days) <= 3]
-        return sum(vals) / len(vals) if vals else None
-
-    fc, src = {}, {}
-    for i in range(1, 31):
-        d = today + timedelta(days=i)
-        temp = t.get(d) if d.isoformat() <= temps.get("forecast_to", "") else None
-        src[d] = "prognoza" if temp is not None else "norma"
-        if temp is None:
-            temp = climate(d)
-        if temp is None:
-            return out
-        fc[d] = (temp, max(0.0, a + b * hdd(temp)))
-    out["forecast"] = {"days": {d.isoformat(): k for d, (_, k) in fc.items()},
-                       "temps": {d.isoformat(): tp for d, (tp, _) in fc.items()},
-                       "source": {d.isoformat(): s for d, s in src.items()}}
-    avg_price = (ZONE_PRICE[0] + ZONE_PRICE[1]) / 2
-    for n in (7, 30):
-        sel = [today + timedelta(days=i) for i in range(1, n + 1)]
-        # ponytail: independent residuals, so the band is too narrow when cold spells run for days;
-        # a block bootstrap of the residuals would size it honestly
-        band = 1.96 * sd * math.sqrt(n)
-        out["forecast"][f"{n}d"] = {"kwh": sum(fc[d][1] for d in sel), "zl": sum(cost_for(d, fc[d][1]) for d in sel),
-                                    "band_kwh": band, "band_zl": band * avg_price}
+    clim = climate_fn(t)
+    weather = lambda d: d.isoformat() <= temps.get("forecast_to", "")
+    temp = lambda d: t.get(d) if weather(d) else clim(d, (today - timedelta(days=300)).year)
+    targets = [today + timedelta(days=i) for i in range(1, 31)]
+    f = methods(complete_rows(days, t), today, targets, temp, sep) if chosen else None
+    if f:
+        pick = chosen["pick"]  # per horizon, from the backtest
+        out["forecast"] = {"days": {d.isoformat(): f[pick["1"]][d] for d in targets},
+                           "temps": {d.isoformat(): temp(d) for d in targets},
+                           "source": {d.isoformat(): "prognoza" if weather(d) else "norma" for d in targets}, "pick": pick}
+        for n in (7, 30):  # bands: empirical error quantiles of this method's past 7- or 30-day sums
+            sel, m = targets[:n], pick[str(n)]
+            out["forecast"][f"{n}d"] = with_band({"kwh": sum(f[m][d] for d in sel), "zl": sum(cost_for(d, f[m][d]) for d in sel),
+                                                  "fixed": sum(fixed_share * fixed_per_day(d, year_kwh) for d in sel)},
+                                                 chosen["q"].get(str(n)))
 
     dev = []  # reality against the forecast made the day before
     for d, v in sorted(days.items()):
@@ -468,10 +839,19 @@ def site_model(today, days, t, temps, year_kwh, forecasts):
             dev.append({"day": d.isoformat(), "forecast": f, "actual": v[0] + v[1],
                         "zl": day_cost(v[0], v[1], d, year_kwh, v[3]) - cost_for(d, f)})
     out["deviation"] = dev
+    out["dev"] = {}  # the previous day, the last 7 and 30 days: actual minus forecast, over the days that have one
+    for n in HORIZONS:
+        sel = [x for x in dev if date.fromisoformat(x["day"]) >= today - timedelta(days=n)]
+        act, fc = sum(x["actual"] for x in sel), sum(x["forecast"] for x in sel)
+        if sel:
+            out["dev"][str(n)] = {"kwh": act - fc, "zl": sum(x["zl"] for x in sel),
+                                  "pct": (act / fc - 1) * 100 if fc else None, "days": len(sel)}
     return out
 
 
-def compute(today, usage=None, camp=None, temps=None, forecasts=None):
+def compute(today, usage=None, camp=None, temps=None, forecasts=None, fresh=False):
+    """Everything the bar and the report show. The forecast method comes from the backtest stored by
+    `energy fetch` once a day; `fresh` (or no stored backtest) runs it here, which takes seconds."""
     usage = usage if usage is not None else load("daily.json", {"days": {}})
     camp = camp if camp is not None else load("camp.json", {"days": {}})
     temps = temps if temps is not None else load("temps.json", {"t": {}})
@@ -481,26 +861,37 @@ def compute(today, usage=None, camp=None, temps=None, forecasts=None):
     t = {date.fromisoformat(k): v for k, v in temps.get("t", {}).items()}
     year_kwh = sum(v[0] + v[1] for d, v in meter.items() if today - timedelta(days=365) < d <= today)
     readings = load(TENANT, {"readings": []})["readings"]
-    sites = split(meter, cdays, tenant_days(readings))
+    sz = seasons()
+    used, notes = season_readings(readings, cdays, sz) if any(sz) else (readings, [])
+    sites = split(meter, cdays, tenant_days(used), sz)
     out = {"year_kwh": year_kwh, "last_hour": usage.get("last_hour"), "fetched_at": usage.get("fetched_at"),
-           "camp_at": camp.get("fetched_at"), "tariff": usage.get("tariff"), "readings": readings, "meter_month":
+           "camp_at": camp.get("fetched_at"), "tariff": usage.get("tariff"), "readings": readings, "seasons": sz,
+           "off_season": any(sz) and not guests(today, sz), "readings_used": used, "tenant_notes": notes,
+           "tenant_over": tenant_over(sites), "days": sites, "meter_month":
            sum(v[0] + v[1] for d, v in meter.items() if d >= today.replace(day=1) and d <= today), "sites": {}}
+    stored = {} if fresh else load(BACKTEST, {}).get("sites", {})
+    out["backtest"] = chosen = stored if all(s in stored for s in SITES) else run_backtest(sites, t, sz)
     for s in SITES:
         site_fc = {made: days for (site, made), days in forecasts.items() if site == s}
-        out["sites"][s] = site_model(today, sites[s], t, temps, year_kwh, site_fc)
+        out["sites"][s] = site_model(today, sites[s], t, temps, year_kwh, site_fc, None if s == "all" else chosen[s],
+                                     sep_for(s, sz))
+    fc = combine(out["sites"]["house"].get("forecast"), out["sites"]["camp"].get("forecast"), chosen["all"])
+    if fc:
+        out["sites"]["all"]["forecast"] = fc
+    # ponytail: off season szkutnik takes the campsite's whole 30 days, even when a season starts inside them
+    if out["off_season"] and "forecast" in out["sites"]["camp"]:  # off season szkutnik = camp, so is his forecast
+        out["sites"]["szkutnik"]["forecast"] = out["sites"]["camp"]["forecast"]
     return out
-
-
-def week_deviation(dev, today):
-    recent = [x for x in dev if date.fromisoformat(x["day"]) >= today - timedelta(days=7)]
-    fsum = sum(x["forecast"] for x in recent)
-    return (sum(x["actual"] for x in recent) / fsum - 1) * 100 if recent and fsum else None
 
 
 # ---------- output ----------
 
 def num(x):
     return f"{x:.2f}" if x < 10 else f"{x:.1f}" if x < 100 else f"{x:.0f}"
+
+
+def snum(x):
+    return f"{x:+.1f}" if abs(x) < 100 else f"{x:+.0f}"
 
 
 def facts(today=None, m=None, now=None):
@@ -511,10 +902,11 @@ def facts(today=None, m=None, now=None):
         return ["power: no data yet"]
     lines = []
     camp_at = m.get("camp_at") or 0
-    if len(m.get("readings", [])) < 2:
+    off_season = m.get("off_season")  # szkutnik = camp, no photos needed
+    if len(m.get("readings", [])) < 2 and not off_season:
         lines.append(f"\004szkutnik\001 {len(m.get('readings', []))} reading(s), need 2")
     for site, stamp in (("all", m["fetched_at"]), ("house", min(m["fetched_at"], camp_at)), ("camp", camp_at),
-                        ("szkutnik", camp_at if len(m.get("readings", [])) > 1 else None)):
+                        ("szkutnik", camp_at if len(m.get("readings", [])) > 1 or off_season else None)):
         if stamp is None:
             continue
         if not stamp or now - stamp > 6 * 3600:
@@ -524,21 +916,130 @@ def facts(today=None, m=None, now=None):
         p = s["periods"]
         to = f" @{m['last_hour']}" if m.get("last_hour") and site == "all" else ""
         since = m["readings"][0][0][8:10] + "." + m["readings"][0][0][5:7] if site == "szkutnik" and m.get("readings") else None
-        name = lambda k: f"since {since}" if k == "year" and since and m["readings"][0][0][:4] == str(today.year) and m["readings"][0][5:10] != "01-01" else k
+        name = lambda k: f"since {since}" if k == "year" and since and m["readings"][0][0][:4] == str(today.year) and m["readings"][0][0][5:10] != "01-01" else k
         lines += [f"\004{site}\001 {name(k)} {num(p[k]['kwh'])}kWh {num(p[k]['zl'])}zł" + (to if k == "today" else "")
                   for k in ("today", "week", "month", "year")]
+        sp = spark_line(site, (m.get("days") or {}).get(site, {}), today)
+        if sp:
+            lines.append(sp)
         f = s.get("forecast")
-        if f:
-            lines += [f"\004{site}\001 +{n}d ~{num(f[f'{n}d']['kwh'])}kWh {num(f[f'{n}d']['zl'])}zł ±{f[f'{n}d']['band_zl']:.0f}"
-                      for n in (7, 30)]
-            wd = week_deviation(s.get("deviation", []), today)
-            if wd is not None:
-                lines.append(f"\004{site}\001 7d vs forecast {wd:+.0f}%")
+        if f:  # the next 7 and 30 days, then the 80 % band in zł
+            for n in (7, 30):
+                x = f[f"{n}d"]
+                band = f" {x['zl80'][0]:.0f}-{x['zl80'][1]:.0f}" if x.get("zl80") else ""
+                lines.append(f"\004{site}\001 +{n}d {num(x['kwh'])}kWh {num(x['zl'])}zł{band}")
+        shown = 0  # deviations from the forecast made the day before; "dev3d" sums the 3 days that have one
+        for n in ("1", "7", "30"):
+            x = (s.get("dev") or {}).get(n)
+            if x and x["days"] > shown:
+                shown = x["days"]
+                pct = f" {x['pct']:+.0f}%" if x["pct"] is not None else ""
+                lines.append(f"\004{site}\001 dev{shown}d {snum(x['kwh'])}kWh {snum(x['zl'])}zł{pct}")
     return lines
 
 
-def report():
-    today = date.today()
+SPARK = "▁▂▃▄▅▆▇█"  # U+2581..U+2588, 8 levels; the bar font (JetBrainsMono Nerd Font) draws each one cell wide
+
+
+def spark(vals):
+    """One bar per kWh value (None: a day without data or incomplete, drawn as a space). The window's least
+    value is the lowest bar and its most the highest; when all are equal every bar stands at level 4."""
+    known = [v for v in vals if v is not None]
+    lo, hi = (min(known), max(known)) if known else (0.0, 0.0)
+    return "".join(" " if v is None else SPARK[3] if hi == lo else SPARK[round((v - lo) / (hi - lo) * 7)] for v in vals)
+
+
+def spark_line(site, days, today, n=14, width=31):
+    """'<site> <bars of the last n complete days, oldest left> <least>-<most>kWh' for the bar; a line too wide
+    drops 'kWh' and then whole days from the old end, never part of a bar. None without a complete day."""
+    vals = [v[0] + v[1] if v and v[2] else None for v in (days.get(today - timedelta(days=i)) for i in range(n, 0, -1))]
+    for k in range(n, 0, -1):
+        known = [v for v in vals[-k:] if v is not None]
+        if not known:
+            return None
+        for unit in ("kWh", ""):
+            text = f"{spark(vals[-k:])} {min(known):.0f}-{max(known):.0f}{unit}"
+            if len(site) + 1 + len(text) <= width:
+                return f"\004{site}\001 {text}"
+    return None
+
+
+def bar_fit(line, width=31):
+    """The bar block is `width` visible characters wide: drop the kWh figure first, then cut the end."""
+    vis = lambda s: len(re.sub(r"[\x01-\x1f]", "", s))
+    if vis(line) > width:
+        line = re.sub(r" [-+~]?[\d.]+kWh", "", line, count=1)
+    return line[:len(line) - max(0, vis(line) - width)]
+
+
+def invoice_checks(all_days, year_kwh):
+    """[(invoice, kWh, zł)]: every invoice in invoices.json that the meter history covers, recomputed with
+    the rates above over its billed days (start to end - 1, the span whose kWh match the invoices)."""
+    out = []
+    for iv in load("invoices.json", []):
+        try:
+            a, b = date.fromisoformat(iv["start"]), date.fromisoformat(iv["end"])
+            float(iv["zl"])
+        except (KeyError, TypeError, ValueError):
+            continue  # a hand-typed entry without its dates or sum
+        ds = [a + timedelta(days=i) for i in range((b - a).days)]
+        if ds and all(d in all_days for d in ds):
+            out.append((iv, sum(all_days[d][0] + all_days[d][1] for d in ds),
+                        sum(day_cost(all_days[d][0], all_days[d][1], d, year_kwh) for d in ds)))
+    return out
+
+
+def stamp(iso):
+    return f"{iso[8:10]}.{iso[5:7]}.{iso[:4]} {iso[11:16]}".rstrip()
+
+
+def tenant_jump(m, today):
+    """The last season end with a computed meter: (end day, szkutnik kWh a day over the reading interval up
+    to it, kWh a day from it to yesterday, when he is the whole campsite), or None."""
+    ends = [n for n in m.get("tenant_notes", []) if n["kind"] == "end"]
+    if not ends:
+        return None
+    n, days = ends[-1], m["days"]["szkutnik"]
+    e, t0 = datetime.fromisoformat(n["at"][0]), datetime.fromisoformat(n["from"][0])
+    after = [days[d][0] + days[d][1] for d in days if e.date() <= d < today and not guests(d, m["seasons"])]
+    return e.date(), (n["at"][1] - n["from"][1]) / ((e - t0).total_seconds() / 86400), sum(after) / len(after) if after else None
+
+
+def tenant_lines(m, today, fmt=lambda x, nd: f"{x:.{nd}f}"):
+    """The report's sentences on szkutnik and the season marks (Polish, like the report); fmt(x, decimals)
+    writes the numbers (energy-charts passes its Polish format)."""
+    sg = lambda x: ("+" if x >= 0 else "-") + fmt(abs(x), 1)
+    sz, out = m.get("seasons") or ((), ()), []
+    periods = guest_periods(sz)
+    if periods:
+        day = lambda x: x.strftime("%d.%m.%Y") if x else "…"
+        out.append("Okresy z gośćmi: " + ", ".join(f"{day(a)} – {day(b)}" for a, b in periods)
+                   + ". Poza nimi szkutnik = cały kemping (SUPLA) i program nie potrzebuje zdjęć licznika.")
+    for n in m.get("tenant_notes", []):
+        a, b = n["from"], n["to"]
+        if n["kind"] == "check":
+            got = b[1] - a[1]
+            out.append(f"Kontrola poza sezonem, odczyty {stamp(a[0])} → {stamp(b[0])}: licznik szkutnika {fmt(got, 1)} kWh, "
+                       + (f"SUPLA {fmt(n['supla'], 1)} kWh, różnica {sg(got - n['supla'])} kWh. Różnica bliska 0 potwierdza, "
+                          "że poza sezonem kemping zużywa tylko prąd szkutnika." if n["supla"] is not None else "SUPLA: brak doby w danych."))
+            continue
+        sign = "−" if n["kind"] == "end" else "+"
+        src, gone = (b, n["at"][1] - a[1]) if n["kind"] == "end" else (a, b[1] - n["at"][1])
+        span = (datetime.fromisoformat(n["at"][0]) - datetime.fromisoformat(a[0])).total_seconds() / 86400 if n["kind"] == "end" \
+            else (datetime.fromisoformat(b[0]) - datetime.fromisoformat(n["at"][0])).total_seconds() / 86400
+        out.append(f"Licznik szkutnika na {stamp(n['at'][0])} (wyliczony): {fmt(n['at'][1], 1)} kWh = odczyt z {stamp(src[0])} "
+                   f"{fmt(src[1], 1)} kWh {sign} SUPLA {fmt(n['supla'], 1)} kWh. Zużycie szkutnika w sezonie w tym przedziale: {fmt(gone, 1)} kWh, "
+                   f"{fmt(gone / span, 1)} kWh na dobę" + (" — UWAGA: ujemne, odczyty i SUPLA się nie zgadzają." if gone < 0 else "."))
+    j = tenant_jump(m, today)
+    if j and j[2] is not None:
+        out.append(f"Od {j[0]:%d.%m.%Y} szkutnik = cały kemping: {fmt(j[1], 1)} → {fmt(j[2], 1)} kWh na dobę. Test rozstrzygający: "
+                   "1 odczyt licznika szkutnika poza sezonem; różnica odczytów MUSI równać się SUPLA w tym czasie, "
+                   "inaczej kemping zużywa prąd także poza szkutnikiem.")
+    return out
+
+
+def report(today=None):
+    today = today or date.today()
     m = compute(today)
     if not m.get("fetched_at"):
         sys.exit("energy: no data yet, run `energy fetch`")
@@ -565,7 +1066,13 @@ def report():
             w("  Odczyty: " + ", ".join(f"{x[0][8:10]}.{x[0][5:7]}.{x[0][:4]} {x[0][11:]} {x[1]:,.1f} kWh" for x in r))
             if r:
                 w(f"  Dane od pierwszego odczytu ({r[0][0][8:10]}.{r[0][0][5:7]}.{r[0][0][:4]}); zużycie między odczytami rozłożone równo na godziny."
-                  + (" Model i prognoza są niewiarygodne poniżej 8 odczytów (odczyt co tydzień)." if len(r) < 8 else ""))
+                  + (" Model i prognoza są niewiarygodne poniżej 8 odczytów (odczyt co tydzień)." if len(r) < 8 and not m["off_season"] else ""))
+            for line in tenant_lines(m, today):
+                w("  " + line)
+            over = m.get("tenant_over") or []
+            if over:
+                w(f"  UWAGA: szkutnik większy od całego kempingu (SUPLA) w {len(over)} dobach, razem o "
+                  f"{sum(k - c for _, k, c in over):.1f} kWh: " + ", ".join(f"{d:%d.%m} {k:.1f} > {c:.1f}" for d, k, c in over))
         for k, p in s["periods"].items():
             share = p["z2"] / p["kwh"] * 100 if p["kwh"] else 0
             w(f"  {names[k]:12} {p['kwh']:9.1f} kWh  ({share:.0f}% w strefie 2)  {p['zl']:9.2f} zł")
@@ -573,32 +1080,77 @@ def report():
         if not mod:
             w("  Prognoza: za mało danych (potrzeba 30 pełnych dni z temperaturą).")
             continue
-        w(f"  Model: kWh/dzień = {mod['a']:.1f} + {mod['b']:.2f} × stopniodni (baza {HDD_BASE}°C), "
+        w(f"  M1: kWh/dzień = {mod['a']:.1f} + {mod['b']:.2f} × stopniodni (baza {HDD_BASE}°C), "
           f"R² {mod['r2']:.2f}, odchylenie reszt {mod['sd']:.1f} kWh, {mod['n']} dni")
         f = s.get("forecast")
         if f:
+            pk = f["pick"]
+            w(f"  Metoda prognozy (najmniejsze MAE w `energy backtest`): 1 doba {pk['1']}, 7 dób {pk['7']}, 30 dób {pk['30']}"
+              + (" (jak kemping: poza sezonem szkutnik = kemping)" if site == "szkutnik" and f is m["sites"]["camp"].get("forecast") else ""))
             for n in (7, 30):
                 x = f[f"{n}d"]
-                w(f"  Prognoza {n} dni: {x['kwh']:.0f} kWh ±{x['band_kwh']:.0f}, {x['zl']:.0f} zł ±{x['band_zl']:.0f} (95 %)")
+                band = lambda k, fmt: (f" (80 %: {x[k + '80'][0]:{fmt}}–{x[k + '80'][1]:{fmt}}, 95 %: {x[k + '95'][0]:{fmt}}–{x[k + '95'][1]:{fmt}})"
+                                       if x.get(k + "80") else " (pasmo: za mało prób w backteście)")
+                w(f"  Prognoza {n} dni: {x['kwh']:.0f} kWh{band('kwh', '.0f')}, {x['zl']:.0f} zł{band('zl', '.0f')}")
         dev = s.get("deviation") or []
         if not dev:
             w("  Odchylenia: brak; porównanie pojawi się dzień po pierwszej zapisanej prognozie.")
         for x in dev[-7:]:
             w(f"  {x['day']}  prognoza {x['forecast']:6.1f}  rzecz. {x['actual']:6.1f} kWh  "
               f"{(x['actual'] / x['forecast'] - 1) * 100 if x['forecast'] else 0:+5.0f}%  {x['zl']:+7.2f} zł")
-        wd = week_deviation(dev, today)
-        if wd is not None:
-            w(f"  Odchylenie ostatnich 7 dni: {wd:+.0f}%")
+        for n in ("1", "7", "30"):
+            x = (s.get("dev") or {}).get(n)
+            if x:
+                w(f"  Odchylenie {'doby poprzedniej' if n == '1' else n + ' dób'} (rzeczywiste − prognoza z dnia poprzedniego, "
+                  f"dób z prognozą: {x['days']}): {x['kwh']:+.1f} kWh, {x['zl']:+.2f} zł"
+                  + (f", {x['pct']:+.0f} %" if x["pct"] is not None else ""))
     mm = sum(m["sites"][s]["periods"]["month"]["kwh"] for s in ("house", "camp"))
     w(f"\nKontrola miesiąca: licznik Energa {m['meter_month']:.1f} kWh, dom + kemping {mm:.1f} kWh"
       + ("" if abs(mm - m["meter_month"]) < 0.05 else " (różnica: kemping większy od licznika w części dni)"))
-    w("Stawki sprawdzone na fakturze FES/00016 (20.08–19.10.2026): wyliczenie 1950,10 zł, faktura 1950,08 zł.")
+    checks = invoice_checks(m["days"]["all"], m["year_kwh"])
+    if checks:
+        iv, kwh, zl = max(checks, key=lambda x: x[0]["end"])
+        w(f"Stawki sprawdzone na najnowszej fakturze z invoices.json, {iv.get('number', '?')} ({iv['start']} – {iv['end']}): "
+          f"wyliczenie {zl:.2f} zł, faktura {float(iv['zl']):.2f} zł ({(zl / float(iv['zl']) - 1) * 100:+.2f} %); "
+          f"{kwh:.0f} kWh wobec {iv.get('kwh', '?')} kWh na fakturze.")
+    else:
+        w("Stawki: brak faktury w invoices.json, którą obejmuje historia licznika.")
+
+
+def print_backtest():
+    today = date.today()
+    m = compute(today, fresh=True)
+    save(BACKTEST, {"made": today.isoformat(), "sites": m["backtest"]})
+    w = print
+    w("Backtest walk-forward: w dniu T każda metoda prognozuje doby T+1..T+30 z pełnych dób przed T (jak pasek tuż\n"
+      "po północy); doby T+1..T+15 dostają rzeczywistą temperaturę (prognoza pogody bez błędu), dalsze normę z lat\n"
+      "archiwum. Błąd = rzeczywiste − prognoza; liczą się okna, w których każda doba jest pełna.")
+    w("\n".join(f"  {k}: {v}" for k, v in METHOD_NAME.items()))
+    w(f"\nMAE w kWh      {'1 doba':>8} {'suma 7 dób':>11} {'suma 30 dób':>12}")
+    for s in SITES:
+        b = m["backtest"][s]
+        cell = lambda v, wd: f"{v:{wd}.1f}" if v is not None else f"{'—':>{wd}}"
+        for meth in b["mae"]:
+            w(f"{s if meth == 'M1' else '':9} {meth:4} {cell(b['mae'][meth]['1'], 8)} {cell(b['mae'][meth]['7'], 11)} {cell(b['mae'][meth]['30'], 12)}")
+        w(f"{'':9} n    {b['n']['1']:8d} {b['n']['7']:11d} {b['n']['30']:12d}")
+        w(f"{'':9} wybrane: 1 doba {b['pick']['1']}, 7 dób {b['pick']['7']}, 30 dób {b['pick']['30']}"
+          + ("" if min(b["n"].values()) >= 30 else "; poniżej 30 prób metoda to M2 i pasma brak"))
+        for k in ("7", "30"):
+            q, c = b["q"].get(k), b["cover"].get(k)
+            if q:
+                w(f"{'':9} pasmo {k} dób: 80 % {q[1]:+.0f}..{q[2]:+.0f} kWh, 95 % {q[0]:+.0f}..{q[3]:+.0f} kWh"
+                  + (f"; pokrycie poza próbą: 80 % → {c[0] * 100:.0f} %, 95 % → {c[1] * 100:.0f} % ({c[2]} prób)" if c else ""))
 
 
 def selftest():
+    import contextlib
+    import io
     import tempfile
-    global STATE
+    global STATE, LOCATION, WEATHER_MODEL, open_meteo
     STATE = tempfile.mkdtemp()  # the self-test never reads or writes the real state
+    LOCATION, WEATHER_MODEL = os.path.join(STATE, "location"), os.path.join(STATE, "weather-model")
+    os.environ["TZ"] = "Europe/Warsaw"  # the meters and the zones live in Polish time
+    time.tzset()
     ok = True
 
     def check(label, cond):
@@ -606,6 +1158,12 @@ def selftest():
         print(("OK   " if cond else "FAIL ") + label)
         ok &= bool(cond)
 
+    where = [location()]
+    for text in ("1.5 2.5\n", "91 2.5\n", "1.5\n", "nan 2.5\n"):
+        with open(LOCATION, "w") as f:
+            f.write(text)
+        where.append(location())
+    check("location from the config file, else Olsztyn", where == [(LAT, LON), (1.5, 2.5), (LAT, LON), (LAT, LON), (LAT, LON)])
     check("capacity thresholds", [capacity_fee(x) for x in (499, 500, 1200, 1201, 2800, 2801)]
           == [5.28, 12.68, 12.68, 21.13, 21.13, 29.58])
     # 10 kWh day zone + 5 kWh night zone on a November day, yearly usage above 2800 kWh:
@@ -617,6 +1175,10 @@ def selftest():
     at = lambda d, h, mi=0: datetime(d.year, d.month, d.day, h, mi)
     check("G12w zones", [zone(at(tue, 14)), zone(at(tue, 16)), zone(at(sat, 16)), zone(at(tue, 5, 59)),
                          zone(at(tue, 6)), zone(at(tue, 22)), zone(at(date(2026, 11, 11), 10))] == [2, 1, 2, 2, 1, 2, 2])
+    # Energa bills Easter Monday and Corpus Christi in zone 2 all day: the meter shows no zone 1 on those days
+    check("moving holidays are free days", [zone(at(date(2026, 4, 6), 10)), zone(at(date(2026, 6, 4), 10)),
+                                            zone(at(date(2027, 3, 29), 10)), zone(at(date(2027, 5, 27), 10)),
+                                            zone(at(date(2026, 4, 7), 10))] == [2, 2, 2, 2, 1])
 
     # SUPLA: phase 1 counts backwards (rae), phase 3 forwards and reads 0 once at 09:40
     base = int(at(tue, 9).timestamp())
@@ -641,6 +1203,15 @@ def selftest():
     check("house = meter - campsite, fixed shares add to 1",
           sp["house"][tue][:2] == [7, 4] and sp["camp"][tue][:2] == [3, 1] and sp["all"][tue][:2] == [10, 5]
           and abs(sp["house"][tue][3] + sp["camp"][tue][3] - 1) < 1e-9)
+    # SUPLA offline for a day: the even spread puts 17.5 kWh of the campsite in zone 2 where the meter saw 16.5
+    nov2 = date(2026, 11, 2)
+    sp = split({nov2: [36.0, 16.5, True]}, {nov2: [24.0, 17.5, 0]})
+    check("campsite zones never exceed the meter zones", sp["camp"][nov2][1] <= 16.5 + 1e-9
+          and abs(sum(sp["house"][nov2][:2]) + sum(sp["camp"][nov2][:2]) - 52.5) < 1e-9)
+    # 2026-03-29 has 23 hours (1380 minutes), so the old 1410-minute bar never passes
+    mar29 = date(2026, 3, 29)
+    sp = split({mar29: [0.0, 30.0, True], tue: [10, 5, True]}, {mar29: [0.0, 18.0, 1375], tue: [3, 1, 1400]})
+    check("a 23-hour day counts as complete", sp["camp"][mar29][2] and not sp["camp"][tue][2])
 
     today = date(2026, 11, 25)  # a Wednesday
     usage = {"days": {}, "fetched_at": 1.0, "last_hour": "11:00", "tariff": "G12W"}
@@ -658,6 +1229,7 @@ def selftest():
     house = sum(usage["days"][target][:2]) - 6
     fcs = {("house", (today - timedelta(days=2)).isoformat()): {target: house / 1.1}}
     m = compute(today, usage, camp, temps, fcs)
+    save(BACKTEST, {"sites": m["backtest"]})  # later compute() calls reuse it, as the bar does
     hm, cm = m["sites"]["house"], m["sites"]["camp"]
     check("week runs Monday to today", abs(cm["periods"]["week"]["kwh"] - 18) < 1e-9)
     check("month from the 1st", abs(cm["periods"]["month"]["kwh"] - 25 * 6) < 1e-9)
@@ -665,10 +1237,43 @@ def selftest():
     check("forecast follows the forecast temperature",
           abs(hm["forecast"]["days"][(today + timedelta(days=3)).isoformat()]
               - (20 + 2.5 * hdd(temps["t"][(today + timedelta(days=3)).isoformat()]))) < 1e-6)
-    check("deviation +10%", abs(week_deviation(hm["deviation"], today) - 10) < 1e-6)
+    dv = hm["dev"]
+    check("deviation +10% over the day before; 7 and 30 days hold that one day", abs(dv["1"]["pct"] - 10) < 1e-6
+          and abs(dv["1"]["kwh"] - house / 11) < 1e-6 and dv["1"]["zl"] > 0 and dv["7"] == dv["30"] == dv["1"]
+          and dv["1"]["days"] == 1)
+    # backtest: a weekday pattern with no weather in it; only M3 (median of the same weekday) gets it exact
+    wk = {today + timedelta(days=i): [(10, 12, 14, 16, 18, 30, 25)[(today + timedelta(days=i)).weekday()], 0.0, True, 1.0]
+          for i in range(-400, 1)}
+    bt = summarize(backtest(wk, {date.fromisoformat(k): v for k, v in temps["t"].items()}, lambda d: None))
+    check("backtest: >= 300 origins, the least MAE wins, bands and coverage for 7 and 30 days",
+          bt["n"]["1"] >= 300 and bt["pick"] == {"1": "M3", "7": "M3", "30": "M3"} and bt["mae"]["M2"]["1"] > 1
+          and bt["q"]["30"] == [0, 0, 0, 0] and bt["cover"]["7"][:2] == [1.0, 1.0]
+          and bands([float(x) for x in range(1, 42)]) == [2, 5, 37, 40])
+    # the owner's all = house + campsite: a weekday house plus a campsite growing 0.05 kWh a day, where the
+    # best method for the sum is not the sum of the best methods
+    u3, c3 = {"days": {}, "fetched_at": 1.0}, {"days": {}, "fetched_at": 1.0}
+    for i in range(-400, 1):
+        d = today + timedelta(days=i)
+        h, cp = (10, 12, 14, 16, 18, 30, 25)[d.weekday()], 5 + 0.05 * (i + 400)
+        u3["days"][d.isoformat()] = [(h + cp) / 2, (h + cp) / 2, True]
+        c3["days"][d.isoformat()] = [cp / 2, cp / 2, 1440]
+    f3 = {s: compute(today, u3, c3, temps, {}, fresh=True)["sites"][s]["forecast"] for s in ("all", "house", "camp")}
+    check("all = house + camp for +7d and +30d",
+          all(abs(f3["all"][k]["kwh"] - f3["house"][k]["kwh"] - f3["camp"][k]["kwh"]) <= 0.5 for k in ("7d", "30d")))
     check("site costs add up to the meter", abs(sum(m["sites"][s]["periods"]["month"]["zl"] for s in ("house", "camp"))
           - sum(day_cost(*usage["days"][date(2026, 11, d).isoformat()][:2], date(2026, 11, d), m["year_kwh"])
                 for d in range(1, 26))) < 1e-6)
+    # the report's rate check comes from invoices.json, not from a sum typed into the code
+    for name, obj in (("daily.json", usage), ("camp.json", camp), ("temps.json", temps),
+                      ("invoices.json", [{"number": "T/1", "start": "2026-10-01", "end": "2026-11-01", "kwh": 900, "zl": 1000.0}])):
+        save(name, obj)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        report(today)
+    oct_zl = sum(day_cost(*usage["days"][(date(2026, 10, 1) + timedelta(days=i)).isoformat()][:2], date(2026, 10, 1) + timedelta(days=i),
+                          m["year_kwh"]) for i in range(31))
+    check("report checks the rates against the newest invoice in the state", f"{oct_zl:.2f} zł" in out.getvalue()
+          and "T/1" in out.getvalue())
     lines = [re.sub(r"[\x01-\x1f]", "", x) for x in facts(today, m, now=2.0 + 7 * 3600)]
     check("stale facts after 6 h", [x.split(":")[0].split(" ")[0] for x in lines] == ["szkutnik", "all", "house", "camp"])
     td = tenant_days([["2026-11-24T12:00", 100.0], ["2026-11-26T12:00", 148.0]])  # 48 kWh over 48 h
@@ -677,12 +1282,92 @@ def selftest():
           and td[date(2026, 11, 25)][1] and not td[date(2026, 11, 24)][1])
     sp = split({date(2026, 11, 25): [20, 40, True]}, {date(2026, 11, 25): [10, 30, 1440]}, td)
     check("szkutnik takes the campsite zone mix", sp["szkutnik"][date(2026, 11, 25)][:2] == [6.0, 18.0])
+    # the readings say 24 kWh on a day SUPLA saw 20: keep the 24, clipping would lose the difference
     sp = split({date(2026, 11, 25): [10, 30, True]}, {date(2026, 11, 25): [5, 15, 1440]}, td)
-    check("szkutnik never above the campsite meter", sum(sp["szkutnik"][date(2026, 11, 25)][:2]) == 20)
-    lines = [re.sub(r"[\x01-\x1f]", "", x) for x in facts(today, m, now=2.0)]
+    check("szkutnik keeps its readings above the campsite meter", abs(sum(sp["szkutnik"][date(2026, 11, 25)][:2]) - 24) < 1e-9
+          and tenant_over(sp) == [(date(2026, 11, 25), 24.0, 20.0)])
+    lines = [re.sub(r"[\x01-\x1f]", "", bar_fit(x)) for x in facts(today, m, now=2.0)]
     al = [x for x in lines if x.startswith("all ")]
     check("today fact has kWh, zł and the hour", al[0].startswith("all today") and al[0].endswith("zł @11:00")
-          and al[4].startswith("all +7d ~") and max(map(len, lines)) <= 31)
+          and al[5].startswith("all +7d ") and max(map(len, lines)) <= 31)
+    hd = [x for x in lines if x.startswith("house dev")]
+    check("bar shows the deviation once per day count", len(hd) == 1 and re.fullmatch(r"house dev1d \+\d\.\dkWh \+\d\.\dzł \+10%", hd[0]))
+    # sparklines: the window's least value is the lowest bar, equal values stand at level 4, a gap is a space
+    ramp = {today - timedelta(days=i): [24.0 - i, 0.0, True, 1.0] for i in range(1, 15)}  # 10 .. 23 kWh, oldest first
+    gap = {**ramp, today - timedelta(days=3): [16.0, 0.0, False, 1.0]}
+    raw = [x for x in facts(today, m, now=2.0) if "\004camp\001 ▄" in x]
+    check("sparkline: 14 days oldest left, scaled to the window, gaps, a narrow line for szkutnik",
+          spark([1, 8, None, 4.5, 8]) == "▁█ ▅█" and spark([3, 3]) == "▄▄"
+          and spark_line("house", ramp, today) == "\004house\001 ▁▂▂▃▃▄▄▅▅▆▆▇▇█ 10-23kWh"
+          and spark_line("szkutnik", ramp, today) == "\004szkutnik\001 ▁▂▂▃▃▄▄▅▅▆▆▇▇█ 10-23"
+          and spark_line("house", gap, today) == "\004house\001 ▁▂▂▃▃▄▄▅▅▆▆ ▇█ 10-23kWh"
+          and spark_line("house", {}, today) is None
+          and raw == ["\004camp\001 ▄▄▄▄▄▄▄▄▄▄▄▄▄▄ 6-6kWh"]
+          and max(len(re.sub(r"[\x01-\x1f]", "", x)) for x in facts(today, m, now=2.0) if "▁" in x or "▄" in x) <= 31)
+    # a tenant line with a 3-digit kWh figure and a 4-digit zł figure is 33 characters and widened the bar block
+    save(TENANT, {"readings": [["2026-10-01T11:53", 9000.0], ["2026-11-24T12:00", 9918.0]]})
+    lines = [re.sub(r"[\x01-\x1f]", "", bar_fit(x)) for x in facts(today, compute(today, usage, camp, temps, fcs), now=2.0)]
+    sz = [x for x in lines if x.startswith("szkutnik since 01.10")]
+    save(TENANT, {"readings": [["2026-01-01T00:00", 16000.0], ["2026-11-24T12:00", 17300.0]]})
+    lines += [re.sub(r"[\x01-\x1f]", "", bar_fit(x)) for x in facts(today, compute(today, usage, camp, temps, fcs), now=2.0)]
+    check("every bar line fits 31 characters; a tenant from 1 January shows the year",
+          sz and max(map(len, lines)) <= 31 and "szkutnik year" in " ".join(lines) and "since 01.01" not in " ".join(lines))
+
+    # season end 15.11: SUPLA 20 kWh a day; 26.11 (Thursday) until 14:33 = 12*420/840 + 8*453/600 = 12.04 kWh
+    end = date(2026, 11, 15)
+    sc = {end + timedelta(days=i): [12.0, 8.0, 1440] for i in range(12)}
+    used, notes = season_readings([["2026-10-20T12:00", 10000.0], ["2026-11-26T14:33", 10500.0]], sc, ((), (end,)))
+    check("season end: the reading after it minus SUPLA is the meter at the end",
+          [n["kind"] for n in notes] == ["end"] and notes[0]["at"][0] == "2026-11-15T00:00" and used[1] == notes[0]["at"]
+          and abs(notes[0]["at"][1] - (10500.0 - 11 * 20 - 12.04)) < 1e-9)
+    # guests until 15.10.2025 (the first mark is an end) and again from 1.05 to 15.11.2026; outside them
+    # szkutnik = campsite, and a reading across a start gets the earlier reading plus SUPLA until the start
+    with contextlib.redirect_stdout(io.StringIO()):
+        for k, x in (("end", "2025-10-15"), ("start", "2026-05-01"), ("end", "2026-11-15")):
+            set_season([k, x])
+    sz, dec = seasons(), date(2025, 12, 1)
+    spring = {date(2026, 4, 20) + timedelta(days=i): [12.0, 8.0, 1440] for i in range(21)}
+    _, notes = season_readings([["2026-04-20T12:00", 100.0], ["2026-05-10T12:00", 400.0]], spring, sz)
+    _, winter = season_readings([["2025-12-01T00:00", 0.0], ["2025-12-03T00:00", 41.0]],
+                                {dec + timedelta(days=i): [12.0, 8.0, 1440] for i in range(3)}, sz)
+    check("seasons: guest periods, two regimes, szkutnik = campsite between them, a start gets its meter, a winter reading checks",
+          guest_periods(sz) == [(None, date(2025, 10, 15)), (date(2026, 5, 1), date(2026, 11, 15))]
+          and [guests(date.fromisoformat(x), sz) for x in ("2025-10-14", "2025-12-01", "2026-06-01", "2026-11-15")] == [True, False, True, False]
+          and sep_for("camp", sz)(dec) is False and sep_for("house", sz)(dec) is None
+          and notes[0]["kind"] == "start" and abs(notes[0]["at"][1] - (100 + 10 * 20 + 12 * 480 / 840 + 8 * 240 / 600)) < 1e-9
+          and winter == [{"kind": "check", "from": ["2025-12-01T00:00", 0.0], "to": ["2025-12-03T00:00", 41.0], "supla": 40.0}]
+          and split({dec: [10, 5, True]}, {dec: [3, 1, 1440]}, {}, sz)["szkutnik"][dec][:2] == [3, 1])
+    save(TENANT, {"readings": [["2026-11-27T14:33", 10500.0]]})
+    save(SEASON, {"end": "2026-11-01"})
+    m2 = compute(today, usage, camp, temps, fcs)
+    lines = [re.sub(r"[\x01-\x1f]", "", x) for x in facts(today, m2, now=2.0)]
+    check("after the season end szkutnik = campsite, no photos asked",
+          m2["sites"]["szkutnik"]["periods"]["today"] == m2["sites"]["camp"]["periods"]["today"]
+          and abs(m2["sites"]["szkutnik"]["periods"]["month"]["kwh"] - 25 * 6) < 1e-9
+          and not any("need 2" in x for x in lines) and any(x.startswith("szkutnik today 6.00kWh") for x in lines))
+    save(SEASON, {})
+
+    # next3 for `forecast3`: [day, min, max, code, mm, cm, m/s], null where unknown; the model from the config file
+    calls, real = [], open_meteo
+    iso = lambda i: (today + timedelta(days=i)).isoformat()
+
+    def fake(url, raw=False):
+        calls.append(url)
+        n = 6
+        return {"time": [iso(i) for i in range(-1, 5)], "temperature_2m_mean": [1.0, 2.0, 3.0] + [None] * 3,
+                "temperature_2m_min": [-1.0] * n, "temperature_2m_max": [4.0] * n, "weather_code": [71] * n,
+                "precipitation_sum": [0.4] * n, "snowfall_sum": [None] * n, "wind_gusts_10m_max": [9.7] * n} if raw else {}
+    open_meteo = fake
+    with open(WEATHER_MODEL, "w") as f:
+        f.write("icon_seamless\n")
+    st = fetch_temps(today)
+    os.remove(WEATHER_MODEL)
+    st2 = fetch_temps(today)
+    open_meteo = real
+    check("next3 carries rain, snow and gusts; the model comes from the config file",
+          st["next3"] == [[iso(i), -1.0, 4.0, 71, 0.4, None, 9.7] for i in (1, 2, 3)] and st["model"] == "icon_seamless"
+          and "&models=icon_seamless" in calls[1] and "wind_speed_unit=ms" in calls[1] and st["forecast_to"] == iso(1)
+          and st2["model"] == "best_match" and "models=" not in calls[-1])
     sys.exit(0 if ok else 1)
 
 
@@ -695,14 +1380,18 @@ if __name__ == "__main__":
             sys.exit(f"energy: fetch failed, keeping old data: {e}")
     elif cmd == "facts":
         print("\n".join(facts()))
-    elif cmd == "bar":  # the energy block on the dwm bar: one fact per 30 s, padded to 31 visible characters
+    elif cmd == "bar":  # the energy block on the dwm bar: one fact per 30 s, fitted to 31 visible characters
         lines = facts()
-        line = lines[int(time.time() // 30) % len(lines)]
+        line = bar_fit(lines[int(time.time() // 30) % len(lines)])
         print(line + " " * max(0, 31 - len(re.sub(r"[\x01-\x1f]", "", line))))
     elif cmd == "report":
         report()
     elif cmd == "reading":
         add_reading(sys.argv[2:])
+    elif cmd == "season":
+        set_season(sys.argv[2:])
+    elif cmd == "backtest":
+        print_backtest()
     elif cmd == "--test":
         selftest()
     else:
