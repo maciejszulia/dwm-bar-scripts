@@ -25,6 +25,45 @@ Skrypty powłoki używane przez lokalną [konfigurację dwmblocks](https://githu
 
 `weather` domyślnie czyta `~/.local/state/agrocamping-recepcja/pogoda.json` i sąsiednią historię `.jsonl`. Skrypt nie wywołuje `pogoda`. Skrypt sam nie pobiera prognoz. Osobna usługa utrzymuje pliki prognozy. To repozytorium nie zawiera instalatora ani dowodu harmonogramu tej usługi. Zmienne `WEATHER_CACHE`, `WEATHER_LOG` i `WEATHER_FACTS` zmieniają domyślne ścieżki plików.
 
+## Lista Power (`energy facts`)
+
+Blok prądu pokazuje 1 linię z `energy facts` i zmienia linię co 30 s. Prawy przycisk myszy na bloku prądu pokazuje wszystkie linie w powiadomieniu „Power”. Każda liczba w tej sekcji jest wartością przykładową.
+
+### Pozycje
+
+| Pozycja | Co liczy |
+|---|---|
+| `all` | Licznik Energa: dom, kemping i szkutnik razem. |
+| `house` | Dom: licznik minus SUPLA, osobno w strefie 1 i w strefie 2. |
+| `camp` | Kemping według SUPLA, razem ze szkutnikiem. |
+| `szkutnik` | Lokator. Poza okresem z gośćmi szkutnik = `camp`. W okresie z gośćmi program liczy szkutnika z odczytów licznika analogowego. |
+
+Jeżeli SUPLA zmierzyła co najwyżej tyle co licznik, to `house` + `camp` = `all` w każdym okresie.
+
+### Linie każdej pozycji
+
+Każda pozycja ma linie w tej kolejności. Przykład dotyczy domu:
+
+| Linia | Znaczenie |
+|---|---|
+| `house today 10.0kWh 8.00zł` | Zużycie i koszt od 00:00. Linia `all` kończy się znacznikiem `@GG:MM`: o tej godzinie kończy się pomiar Energa. |
+| `house week 70.0kWh 70.0zł` | Od poniedziałku. W poniedziałek `week` równa się `today`. |
+| `house month 360kWh 350zł` | Od 1. dnia miesiąca. |
+| `house year 3600kWh 3600zł` | Od 1 stycznia. Jeżeli dane szkutnika zaczynają się później niż 1 stycznia bieżącego roku, to linia ma postać `szkutnik since DD.MM`. |
+| `house ▁▂▄▆█▆▄▂▁▂▄▆▅▃ 6-14kWh` | Wykres 14 pełnych dób. Najstarsza doba stoi z lewej strony. Słupek `▁` to najmniejsze zużycie (6 kWh), słupek `█` to największe (14 kWh). Spacja to doba bez pełnych danych. |
+| `house +7d 90.0kWh 90.0zł 80-105` | Prognoza na 7 kolejnych dób: kWh, zł i pasmo 80 % kosztu (od 80 zł do 105 zł włącznie). |
+| `house +30d 370kWh 360zł 330-400` | Prognoza na 30 kolejnych dób w tym samym formacie. |
+| `house dev1d -3.0kWh -2.0zł -30%` | Odchylenie (`dev`): rzeczywiste zużycie minus prognoza z dnia poprzedniego, w kWh, w zł i w % prognozy. Liczba przed `d` to liczba dób z zapisaną prognozą. |
+
+Program pokazuje odchylenie 1 doby, 7 dób i 30 dób. Program pomija linię, która ma tę samą liczbę dób co poprzednia linia odchylenia. Przez pierwsze 7 dób zapisu prognoz pasek pokazuje `dev2d`, `dev3d` i kolejne liczby zamiast `dev7d`.
+
+### Linie, które wyglądają dziwnie
+
+- Kwota w zł zawiera opłaty stałe: abonamentową, stałą sieciową i mocową. Program dzieli opłaty stałe miesiąca równo na doby. Każda pozycja płaci część równą udziałowi pozycji w kWh licznika z danej doby. Dlatego kwota w zł nie rośnie proporcjonalnie do kWh.
+- Spacja w wykresie `house` lub `camp` oznacza dobę, w której SUPLA pominęła więcej niż 30 minut. Wykres `all` ma wtedy słupek, bo wykres `all` korzysta tylko z licznika Energa.
+- Po zmianie definicji pozycji lub dat sezonu linie `dev` porównują rzeczywistość z prognozami według starej definicji. Program porównuje co najwyżej 30 dób, więc stare prognozy wypadają z porównania po 30 dobach.
+- Linia `stale since DD.MM GG:MM` oznacza, że dane pozycji mają więcej niż 6 h. Sprawdź log serwisu `energy`.
+
 ## Sprawdzenie offline
 
 `weather --test` używa syntetycznych plików prognozy i uruchamia też `forecast3 --test`. Test stawia atrapę `pkill` na początku `PATH`, więc procedury kliknięć nie wysyłają sygnału do działającego paska. Osobna przestrzeń nazw procesów dodatkowo izoluje test. Na Linuksie z włączonymi nieuprzywilejowanymi przestrzeniami nazw użytkownika:
