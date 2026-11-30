@@ -857,6 +857,8 @@ def compute(today, usage=None, camp=None, temps=None, forecasts=None, fresh=Fals
     temps = temps if temps is not None else load("temps.json", {"t": {}})
     forecasts = forecasts if forecasts is not None else read_forecasts()
     meter = {date.fromisoformat(k): v for k, v in usage.get("days", {}).items()}
+    if today in meter:  # Energa flags the running day complete ("cplt") hours before midnight
+        meter[today] = [meter[today][0], meter[today][1], False]
     cdays = {date.fromisoformat(k): v for k, v in camp.get("days", {}).items()}
     t = {date.fromisoformat(k): v for k, v in temps.get("t", {}).items()}
     year_kwh = sum(v[0] + v[1] for d, v in meter.items() if today - timedelta(days=365) < d <= today)
@@ -891,7 +893,7 @@ def num(x):
 
 
 def snum(x):
-    return f"{x:+.1f}" if abs(x) < 100 else f"{x:+.0f}"
+    return f"{round(x, 1) + 0.0:+.1f}" if abs(x) < 100 else f"{x:+.0f}"  # + 0.0 drops a negative zero
 
 
 def facts(today=None, m=None, now=None):
@@ -933,7 +935,7 @@ def facts(today=None, m=None, now=None):
             x = (s.get("dev") or {}).get(n)
             if x and x["days"] > shown:
                 shown = x["days"]
-                pct = f" {x['pct']:+.0f}%" if x["pct"] is not None else ""
+                pct = f" {round(x['pct']):+d}%" if x["pct"] is not None else ""
                 lines.append(f"\004{site}\001 dev{shown}d {snum(x['kwh'])}kWh {snum(x['zl'])}zł{pct}")
     return lines
 
@@ -1080,7 +1082,7 @@ def report(today=None):
         if not mod:
             w("  Prognoza: za mało danych (potrzeba 30 pełnych dni z temperaturą).")
             continue
-        w(f"  M1: kWh/dzień = {mod['a']:.1f} + {mod['b']:.2f} × stopniodni (baza {HDD_BASE}°C), "
+        w(f"  M1: kWh/dzień = {mod['a']:.1f} {round(mod['b'], 2) + 0.0:+.2f} × stopniodni (baza {HDD_BASE}°C), "
           f"R² {mod['r2']:.2f}, odchylenie reszt {mod['sd']:.1f} kWh, {mod['n']} dni")
         f = s.get("forecast")
         if f:
@@ -1097,13 +1099,13 @@ def report(today=None):
             w("  Odchylenia: brak; porównanie pojawi się dzień po pierwszej zapisanej prognozie.")
         for x in dev[-7:]:
             w(f"  {x['day']}  prognoza {x['forecast']:6.1f}  rzecz. {x['actual']:6.1f} kWh  "
-              f"{(x['actual'] / x['forecast'] - 1) * 100 if x['forecast'] else 0:+5.0f}%  {x['zl']:+7.2f} zł")
+              f"{round((x['actual'] / x['forecast'] - 1) * 100) if x['forecast'] else 0:+5d}%  {x['zl']:+7.2f} zł")
         for n in ("1", "7", "30"):
             x = (s.get("dev") or {}).get(n)
             if x:
                 w(f"  Odchylenie {'doby poprzedniej' if n == '1' else n + ' dób'} (rzeczywiste − prognoza z dnia poprzedniego, "
                   f"dób z prognozą: {x['days']}): {x['kwh']:+.1f} kWh, {x['zl']:+.2f} zł"
-                  + (f", {x['pct']:+.0f} %" if x["pct"] is not None else ""))
+                  + (f", {round(x['pct']):+d} %" if x["pct"] is not None else ""))
     mm = sum(m["sites"][s]["periods"]["month"]["kwh"] for s in ("house", "camp"))
     w(f"\nKontrola miesiąca: licznik Energa {m['meter_month']:.1f} kWh, dom + kemping {mm:.1f} kWh"
       + ("" if abs(mm - m["meter_month"]) < 0.05 else " (różnica: kemping większy od licznika w części dni)"))
@@ -1232,6 +1234,8 @@ def selftest():
     save(BACKTEST, {"sites": m["backtest"]})  # later compute() calls reuse it, as the bar does
     hm, cm = m["sites"]["house"], m["sites"]["camp"]
     check("week runs Monday to today", abs(cm["periods"]["week"]["kwh"] - 18) < 1e-9)
+    # Energa flags the running day complete hours before it ends; the backtest of all must not take it whole
+    check("the running day is never complete", usage["days"][today.isoformat()][2] and m["days"]["all"][today][2] is False)
     check("month from the 1st", abs(cm["periods"]["month"]["kwh"] - 25 * 6) < 1e-9)
     check("house model fits the synthetic house", abs(hm["model"]["a"] - 20) < 1e-6 and abs(hm["model"]["b"] - 2.5) < 1e-6)
     check("forecast follows the forecast temperature",
@@ -1291,6 +1295,7 @@ def selftest():
     check("today fact has kWh, zł and the hour", al[0].startswith("all today") and al[0].endswith("zł @11:00")
           and al[5].startswith("all +7d ") and max(map(len, lines)) <= 31)
     hd = [x for x in lines if x.startswith("house dev")]
+    check("signed numbers have no negative zero", snum(-0.04) == "+0.0" and snum(-3.36) == "-3.4" and snum(-250) == "-250")
     check("bar shows the deviation once per day count", len(hd) == 1 and re.fullmatch(r"house dev1d \+\d\.\dkWh \+\d\.\dzł \+10%", hd[0]))
     # sparklines: the window's least value is the lowest bar, equal values stand at level 4, a gap is a space
     ramp = {today - timedelta(days=i): [24.0 - i, 0.0, True, 1.0] for i in range(1, 15)}  # 10 .. 23 kWh, oldest first

@@ -171,6 +171,11 @@ def pct(vals, q):
     return v[min(len(v) - 1, int(q * len(v)))] if v else 0.0
 
 
+def year_ago(d):
+    """The same day a year before; 29 February falls back to 28 February."""
+    return d.replace(year=d.year - 1, day=28) if (d.month, d.day) == (2, 29) else d.replace(year=d.year - 1)
+
+
 def analysis(today, sites, t, m, insights):
     """Correlations, weekday profile, year over year, base load, free-day effect, tenant share, zone shift.
     Every number comes from the state files; findings are appended to `insights`."""
@@ -203,7 +208,7 @@ def analysis(today, sites, t, m, insights):
     base = {s: pct([kwh(s, d) for d in days], 0.05) for s in ("house", "camp")}
 
     a0, a1 = today.replace(day=1), today
-    b0, b1 = a0.replace(year=a0.year - 1), a1.replace(year=a1.year - 1)
+    b0, b1 = year_ago(a0), year_ago(a1)
 
     def span(s, x, y):
         return sum(kwh(s, d) for d in sites[s] if x <= d <= y)
@@ -464,6 +469,8 @@ def check_report(doc, m, today):
     out.append(("pearson and percentile", abs(pearson([1, 2, 3, 4], [2, 4, 6, 8]) - 1) < 1e-12 and pearson([1, 2], [1, 2]) == 0.0
                 and pct(list(range(1, 101)), 0.05) == 6 and pl(12329.4) == "12\u00a0329" and pl(0.6498, 2) == "0,65"
                 and pl(-0.001, 2) == "0,00" and spl(-0.4) == "0" and spl(-3.36, 1) == "-3,4"))
+    out.append(("year over year on 29 February", year_ago(date(2028, 2, 29)) == date(2027, 2, 28)
+                and year_ago(date(2026, 11, 30)) == date(2025, 11, 30)))
     return out
 
 
