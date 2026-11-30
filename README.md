@@ -33,6 +33,45 @@ A separate service must maintain those files; this repository does not install
 or prove that service's schedule. `WEATHER_CACHE`, `WEATHER_LOG` and
 `WEATHER_FACTS` can point at other files.
 
+## The Power list (`energy facts`)
+
+The power block shows one line of `energy facts` and moves to the next line every 30 s. A right click on the power block shows every line in a "Power" notification. Every number in this section is an example.
+
+### Sites
+
+| Site | What it counts |
+|---|---|
+| `all` | The Energa meter: the house, the campsite and szkutnik together. |
+| `house` | The meter minus SUPLA, separately in zone 1 and zone 2. |
+| `camp` | The campsite as SUPLA measures it, szkutnik included. |
+| `szkutnik` | The tenant. Outside the guest periods szkutnik is the whole `camp`; inside them `energy` counts him from readings of his analog meter. |
+
+As long as SUPLA measured no more than the meter, `house` + `camp` = `all` in every period.
+
+### Lines of each site
+
+Each site has its lines in this order, here for the house:
+
+| Line | Meaning |
+|---|---|
+| `house today 10.0kWh 8.00zł` | Use and cost since 00:00. The `all` line ends with `@HH:MM`, the hour Energa's data reach. |
+| `house week 70.0kWh 70.0zł` | Since Monday, so on a Monday `week` equals `today`. |
+| `house month 360kWh 350zł` | Since the 1st of the month. |
+| `house year 3600kWh 3600zł` | Since 1 January. When szkutnik's data start later in the current year, the line reads `szkutnik since DD.MM`. |
+| `house ▁▂▄▆█▆▄▂▁▂▄▆▅▃ 6-14kWh` | The last 14 complete days, oldest on the left. `▁` is the least use (6 kWh), `█` the most (14 kWh); a space is a day without complete data. |
+| `house +7d 90.0kWh 90.0zł 80-105` | Forecast for the next 7 days: kWh, zł and the 80 % band of the cost (80 to 105 zł). |
+| `house +30d 370kWh 360zł 330-400` | The same for the next 30 days. |
+| `house dev1d -3.0kWh -2.0zł -30%` | Deviation: actual use minus the forecast made the day before, in kWh, zł and % of the forecast. The number before `d` counts the days that have a stored forecast. |
+
+`energy` shows the deviation over 1, 7 and 30 days and skips a line whose day count equals the one before it. In the first 7 days of stored forecasts the bar shows `dev2d`, `dev3d` and so on instead of `dev7d`.
+
+### Lines that look odd
+
+- The zł figures include the fixed charges (subscription, fixed network fee and capacity fee). `energy` spreads each month's fixed charges evenly over its days, and each site pays the share of a day that its kWh have of the meter's. So zł do not grow in step with kWh.
+- A space in the `house` or `camp` sparkline marks a day on which SUPLA missed more than 30 minutes. The `all` sparkline keeps its bar, because it uses only the Energa meter.
+- After a change of the site definitions or the season marks, the `dev` lines compare reality with forecasts made under the old definition. They compare at most 30 days, so the old forecasts drop out after 30 days.
+- `stale since DD.MM HH:MM` means the site's data are older than 6 h; check the log of the `energy` service.
+
 ## Offline check
 
 `weather --test` uses synthetic forecast files and also runs `forecast3 --test`.
