@@ -9,6 +9,8 @@
 !LICENSE
 !desktop-stack.svg
 !desktop-stack.pl.svg
+!docs/
+!docs/*.md
 
 !brightness
 !brightness-down
