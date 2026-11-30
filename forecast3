@@ -1,17 +1,73 @@
 #!/bin/sh
-# The next 3 days on the dwm bar in 3-letter words: weekday as the date block spells it, sky, daily minimum:
-# "sob CLD -5°". Sky words: SUN, CLD (cloud), FOG, RAI (rain), SNO (snow), STR (storm).
-# Data comes from `energy fetch` (Open-Meteo, hourly), so the block never reaches the network.
-# The sky word wears the dwm scheme of the sky (6 snow, 7 rain, 8 sun, 4 cloud or fog, 3 storm); the temperature is
-# icy blue at 0 degC and below, yellow from 25 degC, plain white between.
+# The next 3 days on the dwm bar, in English and compact: weekday, sky, daily minimum/maximum in degC, then the
+# precipitation (rain as "2mm" or snow as "3cm") and the strongest gust in m/s: "Mon OVC -6/-1 2mm 11".
+# A value of 0 or below its threshold is left out. Sky words, from the WMO weather code: SUN clear or mainly clear,
+# PRT partly cloudy, OVC overcast, FOG, DRZ drizzle, RAI rain or showers, FRZ freezing drizzle or rain, SNO snow,
+# STR thunderstorm.
+# Data comes from `energy fetch` (Open-Meteo, daily), so the block never reaches the network. `next3` holds 3 days of
+# [date, tmin degC, tmax degC, WMO code, precip mm, snow cm, gust m/s]; null is unknown, and old 4-field days still work.
+# The sky word wears the dwm scheme of the sky (6 snow or ice, 7 rain, 8 sun, 4 cloud or fog, 3 storm); a temperature is
+# icy blue at 0 degC and below, yellow from 25 degC, plain white between; snow is icy blue, rain wears the rain scheme.
 F=${FORECAST3_STATE:-$HOME/.local/state/energy/temps.json}
-[ -s "$F" ] || { echo '--'; exit 0; }
-jq -r '
-def sky: if . <= 1 then ["SUN", 8] elif . <= 3 then ["CLD", 4] elif . <= 48 then ["FOG", 4]
-	elif . <= 67 or (. >= 80 and . <= 82) then ["RAI", 7] elif . <= 77 or . == 85 or . == 86 then ["SNO", 6]
+RAIN_MIN=${FORECAST3_RAIN_MIN:-1}	# mm a day; less is a dry day, the usual climatological threshold
+SNOW_MIN=${FORECAST3_SNOW_MIN:-1}	# cm a day
+GUST_MIN=${FORECAST3_GUST_MIN:-10.8}	# m/s; Beaufort 6 ("strong breeze") starts here
+
+DAYS_JQ='
+def rnd: (. + 0.5) | floor;	# half up, as `weather` rounds
+def c($n): [$n] | implode;
+def temp: rnd as $t | "\(c(if $t <= 0 then 6 elif $t >= 25 then 8 else 1 end))\($t)\u0001";
+def sky: if . == null then ["---", 1] elif . <= 1 then ["SUN", 8] elif . == 2 then ["PRT", 4] elif . == 3 then ["OVC", 4]
+	elif . <= 48 then ["FOG", 4] elif . <= 55 then ["DRZ", 7] elif . <= 57 or . == 66 or . == 67 then ["FRZ", 6]
+	elif . <= 65 or (. >= 80 and . <= 82) then ["RAI", 7] elif . <= 77 or . == 85 or . == 86 then ["SNO", 6]
 	else ["STR", 3] end;
-def wd: ["nie", "pon", "wto", "śro", "czw", "pią", "sob"][.[0] | strptime("%Y-%m-%d") | mktime | strftime("%w") | tonumber];
-[.next3[]? | (.[3] | sky) as $s
-	| (.[1] | round) as $t | (if $t <= 0 then 6 elif $t >= 25 then 8 else 1 end) as $tc
-	| "\u0004\(wd)\u0001 \([$s[1]] | implode)\($s[0]) \([$tc] | implode)\($t)°\u0001"] | join("  ") | if . == "" then "--" else . end
-' "$F" 2>/dev/null || echo '--'
+def wd: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][strptime("%Y-%m-%d") | mktime | strftime("%w") | tonumber];
+[.next3[]? | select(type == "array" and length >= 4 and .[1] != null and .[2] != null)
+	| (.[3] | sky) as $s | (.[4] // 0) as $mm | (.[5] // 0) as $cm
+	# Open-Meteo counts 7 cm of snow as 10 mm of water; snow wins when it is most of the water
+	| ($cm * 10 / 7) as $snow
+	| [ "\(c(4))\(.[0] | wd)\u0001",
+	    "\(c($s[1]))\($s[0])\u0001",
+	    "\(.[1] | temp)/\(.[2] | temp)",
+	    (if $cm >= $snowmin and $snow >= $mm - $snow then "\(c(6))\($cm | rnd)cm\u0001"
+	     elif $mm >= $rainmin then "\(c(7))\($mm | rnd)mm\u0001" else empty end),
+	    (if (.[6] // 0) >= $gustmin then "\(.[6] | rnd)" else empty end) ]
+	| join(" ")]
+| join("  ") | if . == "" then "--" else . end
+'
+
+days() { jq -r --argjson rainmin "$RAIN_MIN" --argjson snowmin "$SNOW_MIN" --argjson gustmin "$GUST_MIN" "$DAYS_JQ" "$@"; }
+
+if [ "${1:-}" = --test ]; then
+	t_dir=$(mktemp -d)
+	t_fail=0
+	trap 'rm -rf "$t_dir"' EXIT
+	check() {	# $1 label, $2 next3 JSON, $3 wanted line without colour codes
+		printf '{"next3":%s}\n' "$2" > "$t_dir/t.json"
+		got=$(FORECAST3_STATE=$t_dir/t.json "$0" | tr -d '\001-\037')
+		if [ "$got" = "$3" ]; then printf 'OK   forecast3 %s\n' "$1"
+		else t_fail=1; printf 'FAIL forecast3 %s: wanted "%s", got "%s"\n' "$1" "$3" "$got"; fi
+	}
+	check 'winter, rain and wind' '[["2026-11-30",-5.5,-1.6,3,2.3,0,9.4],["2026-12-01",-5.3,-0.1,71,4.0,3.2,12.6],["2026-12-02",0.4,5.6,61,0.4,null,null]]' \
+		'Mon OVC -5/-2 2mm  Tue SNO -5/0 3cm 13  Wed RAI 0/6'
+	check 'old 4-field days' '[["2026-11-30",-5.5,-1.6,3],["2026-12-01",-5.3,-0.1,3],["2026-12-02",-5.7,0.9,3]]' \
+		'Mon OVC -5/-2  Tue OVC -5/0  Wed OVC -6/1'
+	check 'no minus zero' '[["2026-12-03",-0.4,2,2,0,0,0]]' 'Thu PRT 0/2'
+	check 'gust threshold' '[["2026-12-04",1,3,45,0,0,10.8],["2026-12-05",1,3,1,0,0,10.7]]' 'Fri FOG 1/3 11  Sat SUN 1/3'
+	check 'rain outweighs snow' '[["2026-12-06",0,2,73,5,1,0]]' 'Sun SNO 0/2 5mm'
+	check 'snow outweighs rain' '[["2026-12-07",-1,1,73,5,3,0]]' 'Mon SNO -1/1 3cm'
+	check 'summer with a storm' '[["2026-07-14",18,31,95,24.6,0,17.2],["2026-07-15",16,27,80,6,0,8],["2026-07-16",15,26,51,1,null,5]]' \
+		'Tue STR 18/31 25mm 17  Wed RAI 16/27 6mm  Thu DRZ 15/26 1mm'
+	check 'freezing rain' '[["2026-12-09",-2,1,67,3,0,6]]' 'Wed FRZ -2/1 3mm'
+	check 'no data' '[]' '--'
+	# colours: icy blue at 0 degC and below, yellow from 25 degC; the sky and the snow keep their schemes
+	printf '{"next3":[["2026-12-08",-1,25,71,2,2,0]]}\n' > "$t_dir/t.json"
+	case $(FORECAST3_STATE=$t_dir/t.json "$0") in
+	"$(printf '\004Tue\001 \006SNO\001 \006-1\001/\01025\001 \0062cm\001')") printf 'OK   forecast3 colours\n' ;;
+	*) t_fail=1; printf 'FAIL forecast3 colours: %s\n' "$(FORECAST3_STATE=$t_dir/t.json "$0" | cat -v)" ;;
+	esac
+	exit $t_fail
+fi
+
+[ -s "$F" ] || { echo '--'; exit 0; }
+days "$F" 2>/dev/null || echo '--'
