@@ -20,6 +20,8 @@ Skrypty powłoki używane przez lokalną [konfigurację dwmblocks](https://githu
 | `brightness` | Czyta sysfs; kółko myszy zmienia jasność. | Dokładnie 1 pasujące urządzenie podświetlenia; `brightnessctl` i prawo zapisu dla zmian. |
 | `brightness-up`, `brightness-down` | Zmieniają jasność i wysyłają sygnał do `dwmblocks`. | `brightnessctl`, `pkill`. |
 | `pogoda` | Przekazuje argumenty do `~/agrocamping-recepcja/scripts/pogoda.mjs`. | Node.js i osobna kopia repozytorium recepcji. Jeżeli argumenty wymagają pobrania, to skrypt pobiera pogodę. |
+| `energy` | Liczy prąd domu, kempingu i lokatora za 1 licznikiem Energa w taryfie G12w. Dom to licznik Energa minus podlicznik SUPLA. Własny blok paska pokazuje kWh i zł, wykres 14 dób, prognozę z pasmem 80 % i odchylenia od prognozy. `energy backtest` wybiera metodę prognozy dla każdego horyzontu. Dokumentacja: [docs/energy.pl.md](docs/energy.pl.md). | Python 3 z biblioteką standardową; `~/.config/energa/credentials` i `~/.config/supla/token` z prawami 600; serwis runit `energy` uruchamia `energy fetch` co 1 h. |
+| `energy-charts` | Zapisuje raport A4 do druku (`report.html`, `report.pdf`) w skali szarości. `energy-charts --test` porównuje liczby raportu z liczbami `energy`. | Python 3, `chromium` do PDF, stan z `energy fetch`. |
 
 `weather` domyślnie czyta `~/.local/state/agrocamping-recepcja/pogoda.json` i sąsiednią historię `.jsonl`. Skrypt nie wywołuje `pogoda`. Skrypt sam nie pobiera prognoz. Osobna usługa utrzymuje pliki prognozy. To repozytorium nie zawiera instalatora ani dowodu harmonogramu tej usługi. Zmienne `WEATHER_CACHE`, `WEATHER_LOG` i `WEATHER_FACTS` zmieniają domyślne ścieżki plików.
 
