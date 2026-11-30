@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Printable power report for the house and the campsite: charts as inline SVG in
-one HTML page, then a PDF through headless Chromium. Numbers come from `energy`
+"""Printable power report for the house, the campsite and szkutnik: charts as inline SVG
+in one HTML page, then a PDF through headless Chromium. Numbers come from `energy`
 itself, so the report and the bar never disagree. Grayscale with a hatch for the
-campsite, because the printer is a mono laser.
+campsite, because the printer is a mono laser; every chart title states its finding.
 
   energy-charts OUT_DIR    writes OUT_DIR/report.html and OUT_DIR/report.pdf
+  energy-charts --test     the report's numbers against `energy` for the same day and state
 """
 import html
 import math
@@ -18,11 +19,22 @@ from datetime import date, datetime, timedelta
 E = importlib.machinery.SourceFileLoader("energy", os.path.join(os.path.dirname(os.path.realpath(__file__)), "energy")).load_module()
 INK, MUTED, GRID = "#1a1a1a", "#555", "#d0d0d0"
 FILL = {"house": "#3a3a3a", "camp": "url(#hatch)"}
-NAME = {"house": "dom", "camp": "kemping"}
+NAME = {"all": "licznik", "house": "dom", "camp": "kemping", "szkutnik": "szkutnik"}
 MONTHS = "sty lut mar kwi maj cze lip sie wrz paź lis gru".split()
+MONTHS_FULL = "styczeń luty marzec kwiecień maj czerwiec lipiec sierpień wrzesień październik listopad grudzień".split()
 DEFS = ('<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
         '<rect width="6" height="6" fill="#bdbdbd"/><line x1="0" y1="0" x2="0" y2="6" stroke="#6a6a6a" stroke-width="2"/>'
         '</pattern></defs>')
+
+
+def pl(x, nd=0):
+    """Polish number: a non-breaking space between thousands, a decimal comma, no negative zero."""
+    return f"{x if round(x, nd) else 0.0:,.{nd}f}".replace(",", "\u00a0").replace(".", ",")
+
+
+def spl(x, nd=0):
+    """pl() with a sign: + or -, and a bare 0 when the value rounds to zero."""
+    return ("+" if x > 0 else "-") + pl(abs(x), nd) if round(x, nd) else pl(0, nd)
 
 
 def legend(x, y):
@@ -39,7 +51,7 @@ def axis(x0, y0, w, h, top, unit, ticks=4):
         v = top * i / ticks
         y = y0 - h * i / ticks
         out += (f'<line x1="{x0}" x2="{x0 + w}" y1="{y:.1f}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>'
-                f'<text x="{x0 - 6}" y="{y + 4:.1f}" font-size="10" fill="{MUTED}" text-anchor="end">{v:,.0f}</text>')
+                f'<text x="{x0 - 6}" y="{y + 4:.1f}" font-size="10" fill="{MUTED}" text-anchor="end">{pl(v, 0 if v == int(v) else 1)}</text>')
     return out + f'<text x="{x0 - 6}" y="{y0 - h - 10}" font-size="10" fill="{MUTED}" text-anchor="end">{unit}</text>'
 
 
@@ -49,30 +61,36 @@ def nice(v):
     return next(k * mag for k in (1, 2, 2.5, 5, 10) if k * mag >= v)
 
 
-def stacked_bars(rows, unit, title, W=720, H=260):
-    """rows: [(label, house, camp)] -> stacked bars, house at the baseline."""
-    x0, y0, w, h = 56, H - 34, W - 70, H - 80
+def title(text, sub="", size=14):
+    """The finding in bold; under it, muted, what the chart shows."""
+    return (f'<text x="0" y="16" font-size="{size}" font-weight="600" fill="{INK}">{html.escape(text)}</text>'
+            + (f'<text x="0" y="32" font-size="10.5" fill="{MUTED}">{html.escape(sub)}</text>' if sub else ""))
+
+
+def stacked_bars(rows, unit, head, sub="", W=720, H=270):
+    """rows: [(label, house, camp)] -> stacked bars, house at the baseline; `head` is the finding."""
+    x0, y0, w, h = 56, H - 34, W - 70, H - 96
     top = nice(max(a + b for _, a, b in rows) * 1.08)
     bw = w / len(rows)
-    out = f'<svg viewBox="0 0 {W} {H}" width="100%">{DEFS}<text x="0" y="16" font-size="14" font-weight="600" fill="{INK}">{html.escape(title)}</text>'
-    out += legend(W - 230, 16) + axis(x0, y0, w, h, top, unit)
+    out = f'<svg viewBox="0 0 {W} {H}" width="100%">{DEFS}{title(head, sub)}'
+    out += legend(W - 230, 52) + axis(x0, y0, w, h, top, unit)
     for i, (lab, a, b) in enumerate(rows):
         x = x0 + i * bw + bw * 0.18
         ha, hb = h * a / top, h * b / top
         out += f'<rect x="{x:.1f}" y="{y0 - ha:.1f}" width="{bw * 0.64:.1f}" height="{ha:.1f}" fill="{FILL["house"]}"/>'
         out += f'<rect x="{x:.1f}" y="{y0 - ha - hb:.1f}" width="{bw * 0.64:.1f}" height="{max(hb - 2, 0):.1f}" rx="2" fill="{FILL["camp"]}"/>'
-        out += f'<text x="{x + bw * 0.32:.1f}" y="{y0 - ha - hb - 4:.1f}" font-size="9" fill="{INK}" text-anchor="middle">{a + b:,.0f}</text>'
+        out += f'<text x="{x + bw * 0.32:.1f}" y="{y0 - ha - hb - 4:.1f}" font-size="9" fill="{INK}" text-anchor="middle">{pl(a + b)}</text>'
         out += f'<text x="{x + bw * 0.32:.1f}" y="{y0 + 14}" font-size="10" fill="{MUTED}" text-anchor="middle">{lab}</text>'
     return out + "</svg>"
 
 
-def lines(series, unit, title, gaps=(), W=720, H=240):
+def lines(series, unit, head, sub="", gaps=(), W=720, H=260):
     """series: {site: [(date, value)]} daily lines; gaps: dates shaded as SUPLA outages."""
-    x0, y0, w, h = 56, H - 34, W - 120, H - 80
+    x0, y0, w, h = 56, H - 34, W - 120, H - 90
     alld = sorted({d for s in series.values() for d, _ in s})
     top = nice(max(v for s in series.values() for _, v in s) * 1.08)
     X = lambda d: x0 + w * (d - alld[0]).days / max((alld[-1] - alld[0]).days, 1)
-    out = f'<svg viewBox="0 0 {W} {H}" width="100%">{DEFS}<text x="0" y="16" font-size="14" font-weight="600" fill="{INK}">{html.escape(title)}</text>'
+    out = f'<svg viewBox="0 0 {W} {H}" width="100%">{DEFS}{title(head, sub)}'
     out += axis(x0, y0, w, h, top, unit)
     for d in gaps:
         out += f'<rect x="{X(d) - 3:.1f}" y="{y0 - h}" width="6" height="{h}" fill="#ececec"/>'
@@ -89,18 +107,52 @@ def lines(series, unit, title, gaps=(), W=720, H=240):
     return out + "</svg>"
 
 
-def scatter(points, r2, title, W=350, H=250):
+def scatter(points, r2, who, W=350, H=250):
     x0, y0, w, h = 46, H - 34, W - 60, H - 96
     xmax = nice(max(x for x, _ in points) + 1)
     top = nice(max(y for _, y in points) * 1.08)
-    out = f'<svg viewBox="0 0 {W} {H}" width="100%"><text x="0" y="16" font-size="13" font-weight="600" fill="{INK}">{html.escape(title)}</text>'
-    out += f'<text x="0" y="32" font-size="11" fill="{MUTED}">R² = {r2:.2f}: temperatura nie tłumaczy zużycia</text>'
+    finding = (f"{who}: temperatura nie tłumaczy zużycia" if r2 < 0.1
+               else f"{who}: temperatura tłumaczy {pl(r2 * 100)} % zmienności zużycia")
+    out = f'<svg viewBox="0 0 {W} {H}" width="100%">{title(finding, f"R² = {pl(r2, 2)} (stopniodni, metoda M1)", 13)}'
     out += axis(x0, y0, w, h, top, "kWh", ticks=5)
     for x, y in points:
         out += f'<circle cx="{x0 + w * x / xmax:.1f}" cy="{y0 - h * y / top:.1f}" r="2.2" fill="#555" fill-opacity="0.55"/>'
-    out += f'<text x="{x0 + w}" y="{y0 + 26}" font-size="10" fill="{MUTED}" text-anchor="end">stopniodni (15,5 °C − średnia temperatura doby)</text>'
+    out += (f'<text x="{x0 + w}" y="{y0 + 26}" font-size="10" fill="{MUTED}" text-anchor="end">'
+            f'stopniodni ({pl(E.HDD_BASE, 1)} °C − średnia temperatura doby)</text>')
     for i in range(6):
-        out += f'<text x="{x0 + w * i / 5:.1f}" y="{y0 + 14}" font-size="10" fill="{MUTED}" text-anchor="middle">{xmax * i / 5:.0f}</text>'
+        out += f'<text x="{x0 + w * i / 5:.1f}" y="{y0 + 14}" font-size="10" fill="{MUTED}" text-anchor="middle">{pl(xmax * i / 5)}</text>'
+    return out + "</svg>"
+
+
+def bands_chart(fc, n, W=720):
+    """The next n days per site: the 95 % band light, the 80 % band hatched, the forecast a black tick; the kWh
+    and zł figures with both bands above and below each bar, the backtest's method next to the name."""
+    rows = [s for s in E.SITES if fc.get(s) and fc[s][f"{n}d"].get("kwh80")]
+    if not rows:
+        return ""
+    x0, w, rh, y = 150, W - 154, 40, 50
+    top = nice(max(fc[s][f"{n}d"]["kwh95"][1] for s in rows) * 1.05)
+    X = lambda v: x0 + w * v / top
+    a = fc["all"][f"{n}d"] if "all" in rows else fc[rows[0]][f"{n}d"]
+    head = f"Za {n} dób licznik zużyje {pl(a['kwh'])} kWh za {pl(a['zl'])} zł; 80 % szans: {pl(a['zl80'][0])}–{pl(a['zl80'][1])} zł"
+    sub = "jasny pasek: pasmo 95 %, kreskowany: 80 %, czarna kreska: prognoza; w nawiasie metoda z backtestu"
+    out = f'<svg viewBox="0 0 {W} {y + rh * len(rows) + 24}" width="100%">{DEFS}{title(head, sub, 13)}'
+    ya = y + rh * len(rows)
+    for k in range(5):
+        out += (f'<line x1="{X(top * k / 4):.1f}" x2="{X(top * k / 4):.1f}" y1="{y - 4}" y2="{ya - 4}" stroke="{GRID}" stroke-width="1"/>'
+                f'<text x="{X(top * k / 4):.1f}" y="{ya + 8}" font-size="9" fill="{MUTED}" '
+                f'text-anchor="{"start" if k == 0 else "end" if k == 4 else "middle"}">{pl(top * k / 4)}{" kWh" if k == 4 else ""}</text>')
+    for i, s in enumerate(rows):
+        x, top_y = fc[s][f"{n}d"], y + i * rh
+        pick = fc[s]["pick"][str(n)]
+        out += (f'<text x="0" y="{top_y + 12}" font-size="10.5" font-weight="600" fill="{INK}">{NAME[s]} ({pick})</text>'
+                f'<text x="0" y="{top_y + 25}" font-size="9.5" fill="{INK}">{pl(x["kwh"])} kWh, {pl(x["zl"])} zł</text>'
+                f'<rect x="{X(x["kwh95"][0]):.1f}" y="{top_y + 2}" width="{X(x["kwh95"][1]) - X(x["kwh95"][0]):.1f}" height="14" fill="#dedede"/>'
+                f'<rect x="{X(x["kwh80"][0]):.1f}" y="{top_y + 2}" width="{X(x["kwh80"][1]) - X(x["kwh80"][0]):.1f}" height="14" fill="url(#hatch)"/>'
+                f'<line x1="{X(x["kwh"]):.1f}" x2="{X(x["kwh"]):.1f}" y1="{top_y - 1}" y2="{top_y + 19}" stroke="{INK}" stroke-width="2.5"/>'
+                f'<text x="{x0}" y="{top_y + 30}" font-size="9" fill="{MUTED}">80 %: {pl(x["kwh80"][0])}–{pl(x["kwh80"][1])} kWh, '
+                f'{pl(x["zl80"][0])}–{pl(x["zl80"][1])} zł; 95 %: {pl(x["kwh95"][0])}–{pl(x["kwh95"][1])} kWh, '
+                f'{pl(x["zl95"][0])}–{pl(x["zl95"][1])} zł</text>')
     return out + "</svg>"
 
 
@@ -119,7 +171,7 @@ def pct(vals, q):
     return v[min(len(v) - 1, int(q * len(v)))] if v else 0.0
 
 
-def analysis(today, sites, t, cdays, m, year_kwh, insights):
+def analysis(today, sites, t, m, insights):
     """Correlations, weekday profile, year over year, base load, free-day effect, tenant share, zone shift.
     Every number comes from the state files; findings are appended to `insights`."""
     days = [d for d, v in sites["house"].items() if v[2] and d in t and today - timedelta(days=365) <= d < today]
@@ -130,16 +182,18 @@ def analysis(today, sites, t, cdays, m, year_kwh, insights):
     names = list(cols)
     head = "".join(f"<th>{n}</th>" for n in names)
     corr = "".join(f"<tr><td>{a}</td>" + "".join(
-        f"<td>{pearson(cols[a], cols[b]):+.2f}</td>" if a != b else "<td>—</td>" for b in names) + "</tr>" for a in names[:3])
+        f"<td>{pl(pearson(cols[a], cols[b]), 2)}</td>" if a != b else "<td>—</td>" for b in names) + "</tr>" for a in names[:3])
     r_hc = pearson(cols["dom"], cols["kemping"])
     r_ct = pearson(cols["kemping"], cols["temperatura"])
     r_ht = pearson(cols["dom"], cols["temperatura"])
 
     wd = "pon wto śro czw pią sob nie".split()
+    wd_full = "poniedziałek wtorek środa czwartek piątek sobota niedziela".split()
     prof = []
     for i, name in enumerate(wd):
         sel = [d for d in days if d.weekday() == i]
         prof.append((name, sum(kwh("house", d) for d in sel) / max(len(sel), 1), sum(kwh("camp", d) for d in sel) / max(len(sel), 1)))
+    peak = max(range(7), key=lambda i: prof[i][1] + prof[i][2])
     free = {f: [d for d in days if E.free_day(d) == f] for f in (True, False)}
     eff = {s: (sum(kwh(s, d) for d in free[True]) / max(len(free[True]), 1),
                sum(kwh(s, d) for d in free[False]) / max(len(free[False]), 1)) for s in ("house", "camp")}
@@ -150,64 +204,75 @@ def analysis(today, sites, t, cdays, m, year_kwh, insights):
 
     a0, a1 = today.replace(day=1), today
     b0, b1 = a0.replace(year=a0.year - 1), a1.replace(year=a1.year - 1)
+
     def span(s, x, y):
         return sum(kwh(s, d) for d in sites[s] if x <= d <= y)
     yoy = [(s, span(s, b0, b1), span(s, a0, a1)) for s in ("all", "house", "camp")]
-    yoy_rows = "".join(f"<tr><td>{n}</td><td>{x:,.0f} kWh</td><td>{y:,.0f} kWh</td><td>{(y / x - 1) * 100 if x else 0:+.0f} %</td></tr>"
+    yoy_rows = "".join(f"<tr><td>{n}</td><td>{pl(x)} kWh</td><td>{pl(y)} kWh</td><td>{(y / x - 1) * 100 if x else 0:+.0f} %</td></tr>"
                        for (s, x, y), n in zip(yoy, ("razem", "dom", "kemping")))
 
     z1_year = sum(sites["all"][d][0] for d in sites["all"] if today - timedelta(days=365) < d <= today)
     shift = 0.10 * z1_year * (E.ZONE_PRICE[0] - E.ZONE_PRICE[1])
 
+    # szkutnik's share of the campsite in the guest periods (his readings); outside them he is the whole campsite
+    sz = m.get("seasons") or ((), ())
+    td = [d for d in sites["szkutnik"] if d < today and E.guests(d, sz)]
     share_txt = ""
-    # SUPLA gaps are spread over their hours, so every day between the first and the last reading counts
-    td = {d: v for d, v in sites["szkutnik"].items() if d < today}
     if td:
-        tk = sum(v[0] + v[1] for v in td.values())
+        tk = sum(kwh("szkutnik", d) for d in td)
         ck = sum(kwh("camp", d) for d in td)
-        share_txt = (f"<p>Szkutnik w dobach między odczytami ({len(td)} dób): {tk:,.0f} kWh z {ck:,.0f} kWh kempingu, "
-                     f"czyli {tk / ck * 100 if ck else 0:.0f} %.</p>")
-        insights.append(f"Szkutnik zużywa {tk / ck * 100 if ck else 0:.0f} % prądu kempingu ({len(td)} dób między odczytami licznika).")
+        share = tk / ck * 100 if ck else 0
+        share_txt = (f"<p>Szkutnik w sezonie, w dobach z odczytów licznika ({len(td)} dób): {pl(tk)} kWh z {pl(ck)} kWh kempingu, "
+                     f"czyli {pl(share)} %; poza sezonem szkutnik to cały kemping.</p>")
+        insights.append(f"W sezonie szkutnik zużywa {pl(share)} % prądu kempingu ({len(td)} dób z odczytów licznika); poza sezonem cały kemping to szkutnik.")
 
     strongest = max(((a, b, pearson(cols[a], cols[b])) for i, a in enumerate(names) for b in names[i + 1:]),
                     key=lambda x: abs(x[2]))
-    insights.append(f"Najsilniejsza zależność w danych dobowych z roku: {strongest[0]} i {strongest[1]}, r = {strongest[2]:+.2f}. "
-                    f"Temperatura: z domem r = {r_ht:+.2f}, z kempingiem r = {r_ct:+.2f}; dom z kempingiem r = {r_hc:+.2f}.")
-    insights.append(f"Pobór stały (5. percentyl doby): dom {base['house']:.1f} kWh, kemping {base['camp']:.1f} kWh na dobę, "
-                    f"czyli ok. {base['house'] * 365 * price['house']:,.0f} zł i {base['camp'] * 365 * price['camp']:,.0f} zł rocznie za samo czuwanie urządzeń.")
-    insights.append(f"Dni wolne: dom {eff['house'][0]:.1f} kWh wobec {eff['house'][1]:.1f} kWh w dni robocze "
-                    f"({(eff['house'][0] / eff['house'][1] - 1) * 100 if eff['house'][1] else 0:+.0f} %), kemping {eff['camp'][0]:.1f} wobec {eff['camp'][1]:.1f} kWh "
-                    f"({(eff['camp'][0] / eff['camp'][1] - 1) * 100 if eff['camp'][1] else 0:+.0f} %).")
-    insights.append(f"Przeniesienie 10 % zużycia ze strefy 1 do strefy 2 oszczędza ok. {shift:,.0f} zł rocznie "
-                    f"(strefa 1 w ostatnich 365 dniach: {z1_year:,.0f} kWh).")
+    insights.append(f"Najsilniejsza zależność w danych dobowych z roku: {strongest[0]} i {strongest[1]}, r = {pl(strongest[2], 2)}. "
+                    f"Temperatura: z domem r = {pl(r_ht, 2)}, z kempingiem r = {pl(r_ct, 2)}; dom z kempingiem r = {pl(r_hc, 2)}.")
+    insights.append(f"Pobór stały (5. percentyl doby): dom {pl(base['house'], 1)} kWh, kemping {pl(base['camp'], 1)} kWh na dobę, "
+                    f"czyli {pl(base['house'] * 365 * price['house'])} zł i {pl(base['camp'] * 365 * price['camp'])} zł rocznie "
+                    "za samo czuwanie urządzeń (średnia cena 1 kWh z tego roku).")
+    insights.append(f"Dni wolne: dom {pl(eff['house'][0], 1)} kWh wobec {pl(eff['house'][1], 1)} kWh w dni robocze "
+                    f"({(eff['house'][0] / eff['house'][1] - 1) * 100 if eff['house'][1] else 0:+.0f} %), kemping {pl(eff['camp'][0], 1)} "
+                    f"wobec {pl(eff['camp'][1], 1)} kWh ({(eff['camp'][0] / eff['camp'][1] - 1) * 100 if eff['camp'][1] else 0:+.0f} %).")
+    insights.append(f"Przeniesienie 10 % zużycia ze strefy 1 do strefy 2 oszczędza {pl(shift)} zł rocznie "
+                    f"(strefa 1 w 365 dniach do {today:%d.%m.%Y}: {pl(z1_year)} kWh).")
     x0, y0 = yoy[0][1], yoy[0][2]
-    insights.append(f"Od 1 do {today:%d.%m} licznik zużył {y0:,.0f} kWh wobec {x0:,.0f} kWh w tym samym okresie rok temu "
+    insights.append(f"Od 1 do {today:%d.%m} licznik zużył {pl(y0)} kWh wobec {pl(x0)} kWh w tym samym okresie rok wcześniej "
                     f"({(y0 / x0 - 1) * 100 if x0 else 0:+.0f} %).")
 
+    week_head = (f"Najwięcej prądu idzie w dniu: {wd_full[peak]}, średnio {pl(prof[peak][1] + prof[peak][2], 1)} kWh na dobę "
+                 f"(dom {pl(prof[peak][1], 1)}, kemping {pl(prof[peak][2], 1)})")
     return f"""<div style="break-before: page">
-<h2>Analizy i korelacje (doby z pełnymi danymi z ostatnich 365 dni: {len(days)})</h2>
+<h2>Analizy i korelacje (doby z pełnymi danymi z 365 dni do {today:%d.%m.%Y}: {len(days)})</h2>
 <table><tr><th>r Pearsona</th>{head}</tr>{corr}</table>
-<div class="sub">r od −1 do +1; |r| poniżej 0,3 oznacza słabą zależność liniową. Dzień wolny: sobota, niedziela, święto stałe.</div>
-{stacked_bars(prof, "kWh", "Średnie zużycie według dnia tygodnia (kWh na dobę)", H=230)}
+<div class="sub">r od −1 do +1; |r| poniżej 0,3 oznacza słabą zależność liniową. Dzień wolny: sobota, niedziela, święto stałe,
+Poniedziałek Wielkanocny i Boże Ciało.</div>
+{stacked_bars(prof, "kWh", week_head, H=240)}
 <h2>Rok do roku: od 1 do {today:%d.%m}</h2>
 <table><tr><th></th><th>{b0.year}</th><th>{a0.year}</th><th>zmiana</th></tr>{yoy_rows}</table>
 <h2>Pobór stały i efekt dni wolnych</h2>
 <table><tr><th></th><th>pobór stały (5. percentyl doby)</th><th>dzień wolny</th><th>dzień roboczy</th><th>średnia cena 1 kWh w tym roku</th></tr>
-<tr><td>dom</td><td>{base['house']:.1f} kWh</td><td>{eff['house'][0]:.1f} kWh</td><td>{eff['house'][1]:.1f} kWh</td><td>{price['house']:.3f} zł</td></tr>
-<tr><td>kemping</td><td>{base['camp']:.1f} kWh</td><td>{eff['camp'][0]:.1f} kWh</td><td>{eff['camp'][1]:.1f} kWh</td><td>{price['camp']:.3f} zł</td></tr></table>
+<tr><td>dom</td><td>{pl(base['house'], 1)} kWh</td><td>{pl(eff['house'][0], 1)} kWh</td><td>{pl(eff['house'][1], 1)} kWh</td><td>{pl(price['house'], 3)} zł</td></tr>
+<tr><td>kemping</td><td>{pl(base['camp'], 1)} kWh</td><td>{pl(eff['camp'][0], 1)} kWh</td><td>{pl(eff['camp'][1], 1)} kWh</td><td>{pl(price['camp'], 3)} zł</td></tr></table>
 {share_txt}
-<p>Scenariusz: 10 % zużycia strefy 1 przeniesione do strefy 2 daje ok. {shift:,.0f} zł rocznie.</p>
+<p>Scenariusz: 10 % zużycia strefy 1 przeniesione do strefy 2 daje {pl(shift)} zł rocznie.</p>
 </div>"""
 
 
-def main(out_dir):
-    today = date.today()
-    usage, camp, temps = E.load("daily.json", {"days": {}}), E.load("camp.json", {"days": {}}), E.load("temps.json", {"t": {}})
-    meter = {date.fromisoformat(k): v for k, v in usage["days"].items()}
-    cdays = {date.fromisoformat(k): v for k, v in camp["days"].items()}
+def dev_cell(x):
+    return "<td>—</td>" if not x else (f"<td>{spl(x['kwh'], 1)} kWh<br>{spl(x['zl'], 2)} zł"
+                                       + (f"<br>{spl(x['pct'])} %" if x["pct"] is not None else "") + f"<br>dób: {x['days']}</td>")
+
+
+def build(today):
+    """(the report's HTML, the `energy` numbers it shows) for `today` and the state in ENERGY_STATE."""
+    temps = E.load("temps.json", {"t": {}})
+    cdays = {date.fromisoformat(k): v for k, v in E.load("camp.json", {"days": {}})["days"].items()}
     t = {date.fromisoformat(k): v for k, v in temps["t"].items()}
     m = E.compute(today)
-    sites = E.split(meter, cdays, E.tenant_days(E.load(E.TENANT, {"readings": []})["readings"]))
+    sites = m["days"]  # the same split as the bar: season marks, szkutnik's readings, zone caps
     year_kwh = m["year_kwh"]
     first = min(cdays) if cdays else today
     months = defaultdict(lambda: {"house": [0, 0], "camp": [0, 0]})
@@ -222,63 +287,100 @@ def main(out_dir):
     zl_rows = [(lab(k), months[k]["house"][1], months[k]["camp"][1]) for k in keys]
     d90 = [today - timedelta(days=i) for i in range(90, 0, -1)]
     daily = {s: [(d, sum(sites[s][d][:2])) for d in d90 if d in sites[s]] for s in ("house", "camp")}
-    gaps = [d for d in d90 if d not in cdays or cdays[d][2] < 1410]
+    gaps = [d for d in d90 if d not in cdays or not E.supla_full(d, cdays[d][2])]
     sc = {s: [(E.hdd(t[d]), v[0] + v[1]) for d, v in sites[s].items() if v[2] and d in t and today - timedelta(days=365) <= d < today]
           for s in ("house", "camp")}
-    fc = {s: m["sites"][s].get("forecast") for s in ("house", "camp")}
+    fc = {s: m["sites"][s].get("forecast") for s in E.SITES}
+    bt = m["backtest"]
 
     p = {s: m["sites"][s]["periods"] for s in E.SITES}
-    names = {"today": datetime.now().strftime("dziś – %d.%m.%Y, %H:%M"), "week": "ten tydzień", "month": "ten miesiąc", "year": "ten rok"}
-    table = "".join(f"<tr><td>{names[k]}</td>" + "".join(f"<td>{p[s][k]['kwh']:,.1f} kWh<br><b>{p[s][k]['zl']:,.2f} zł</b></td>" for s in E.SITES) + "</tr>"
-                    for k in names)
-    ftable = "".join(f"<tr><td>następne {n} dni</td>" + "".join(
-        f"<td>{fc[s][f'{n}d']['kwh']:,.0f} kWh<br><b>{fc[s][f'{n}d']['zl']:,.0f} zł</b> ±{fc[s][f'{n}d']['band_zl']:,.0f}</td>" if fc[s] else "<td>—</td>"
-        for s in ("house", "camp")) + "</tr>" for n in (7, 30))
+    names = {"today": f"dziś – {today:%d.%m.%Y}, {datetime.now():%H:%M}", "week": "ten tydzień", "month": "ten miesiąc", "year": "ten rok"}
+    table = "".join(f"<tr><td>{names[k]}</td>" + "".join(f"<td>{pl(p[s][k]['kwh'], 1)} kWh<br><b>{pl(p[s][k]['zl'], 2)} zł</b></td>"
+                                                          for s in E.SITES) + "</tr>" for k in names)
+    band = lambda x, k: f"{pl(x[k][0])}–{pl(x[k][1])}" if x.get(k) else "—"
+    ftable = "".join(f"<tr><td>{NAME[s]}</td>" + "".join(
+        f"<td>{fc[s]['pick'][str(n)]}</td><td>{pl(fc[s][f'{n}d']['kwh'])} kWh<br><b>{pl(fc[s][f'{n}d']['zl'])} zł</b></td>"
+        f"<td>{band(fc[s][f'{n}d'], 'kwh80')} kWh<br>{band(fc[s][f'{n}d'], 'zl80')} zł</td>"
+        f"<td>{band(fc[s][f'{n}d'], 'kwh95')} kWh<br>{band(fc[s][f'{n}d'], 'zl95')} zł</td>" for n in (7, 30)) + "</tr>"
+        for s in E.SITES if fc[s])
+    dtable = "".join(f"<tr><td>{NAME[s]}</td>" + "".join(dev_cell((m['sites'][s].get('dev') or {}).get(n)) for n in ("1", "7", "30")) + "</tr>"
+                     for s in E.SITES)
+
+    # findings, every number from the state files
     camp_share = p["camp"]["year"]["kwh"] / p["all"]["year"]["kwh"] * 100 if p["all"]["year"]["kwh"] else 0
-    night = [v for d, v in cdays.items() if today - timedelta(days=30) <= d < today and v[2] >= 1410]
-    camp_base = sum(v[0] + v[1] for v in night) / len(night) if night else 0
-    full_nov = sum(1 for d, v in cdays.items() if d.year == today.year and d.month == today.month and v[2] >= 1410)
+    sz = m.get("seasons") or ((), ())
+    ends = [b for _, b in E.guest_periods(sz) if b and b <= today]
+    since = ends[-1] if m.get("off_season") and ends else today - timedelta(days=30)
+    full = [d for d, v in cdays.items() if since <= d < today and E.supla_full(d, v[2])]
+    camp_base = sum(cdays[d][0] + cdays[d][1] for d in full) / len(full) if full else 0
+    work = [d for d in full if not E.free_day(d)]
+    night = sum(cdays[d][1] for d in work) / (10 * len(work)) if work else 0  # a working day has 10 zone-2 hours
+    month_days = [d for d in cdays if d.year == today.year and d.month == today.month and d < today]
+    full_month = sum(1 for d in month_days if E.supla_full(d, cdays[d][2]))
     z2 = {s: p[s]["year"]["z2"] / p[s]["year"]["kwh"] * 100 if p[s]["year"]["kwh"] else 0 for s in ("house", "camp")}
+    gap_zl = E.ZONE_PRICE[0] - E.ZONE_PRICE[1]
+    mod = {s: m["sites"][s].get("model", {}) for s in ("house", "camp")}
     insights = [
-        f"Kemping zużył w tym roku {camp_share:.0f} % prądu z licznika ({p['camp']['year']['kwh']:,.0f} z {p['all']['year']['kwh']:,.0f} kWh) "
-        f"i kosztował {p['camp']['year']['zl']:,.0f} zł; dom {p['house']['year']['zl']:,.0f} zł.",
-        f"Kemping poza sezonem pobiera średnio {camp_base:.0f} kWh na dobę (ostatnie 30 dni, tylko pełne doby SUPLA), "
-        f"czyli ok. {camp_base * 30 * ((1 - z2['camp'] / 100) * E.ZONE_PRICE[0] + z2['camp'] / 100 * E.ZONE_PRICE[1]):,.0f} zł miesięcznie (ceny z obu stref według udziału kempingu). Pobór idzie głównie fazą 1 i trwa także w nocy "
-        "(0,7–1,2 kWh na godzinę). Dużą część tego poboru robi całoroczny lokator (szkutnik, licznik analogowy za SUPLA); "
-        "jego udział w kempingu podaje strona „Analizy i korelacje”.",
-        "Temperatura nie tłumaczy zużycia ani domu, ani kempingu (R² 0,00), więc prognoza to w praktyce średnia z roku; "
-        "dokładniejsza byłaby prognoza z ostatnich 4 tygodni z podziałem na dni robocze i wolne.",
-        f"Strefa 2 (tańsza o 0,70 zł/kWh) to {z2['house']:.0f} % zużycia domu i {z2['camp']:.0f} % zużycia kempingu; "
-        "każda kWh przeniesiona na 13:00–15:00, 22:00–06:00 albo na weekend oszczędza 0,70 zł.",
+        f"Kemping zużył w tym roku {pl(camp_share)} % prądu z licznika ({pl(p['camp']['year']['kwh'])} z {pl(p['all']['year']['kwh'])} kWh) "
+        f"i kosztował {pl(p['camp']['year']['zl'])} zł; dom {pl(p['house']['year']['zl'])} zł.",
+        (f"Od końca sezonu ({since:%d.%m.%Y})" if m.get("off_season") and ends else f"W 30 dobach do {today:%d.%m.%Y}")
+        + f" kemping pobiera średnio {pl(camp_base, 1)} kWh na dobę (pełne doby SUPLA: {len(full)}), czyli "
+        f"{pl(camp_base * 30 * ((1 - z2['camp'] / 100) * E.ZONE_PRICE[0] + z2['camp'] / 100 * E.ZONE_PRICE[1]))} zł na 30 dób "
+        f"(ceny obu stref według udziału kempingu). W godzinach strefy 2 dni roboczych (22:00–06:00 i 13:00–15:00) "
+        f"kemping pobiera średnio {pl(night, 2)} kWh na godzinę.",
+        f"Prognozę wybiera backtest (najmniejszy błąd MAE): dom {fc['house']['pick']['7'] if fc['house'] else '—'} dla 7 dób i "
+        f"{fc['house']['pick']['30'] if fc['house'] else '—'} dla 30 dób, kemping {fc['camp']['pick']['7'] if fc['camp'] else '—'} i "
+        f"{fc['camp']['pick']['30'] if fc['camp'] else '—'}; licznik = dom + kemping. Stopniodni (M1) mają R² dom "
+        f"{pl(mod['house'].get('r2', 0), 2)}, kemping {pl(mod['camp'].get('r2', 0), 2)}. Średni błąd sumy 30 dób: "
+        + ", ".join(f"{NAME[s]} {pl(bt[s]['mae'][bt[s]['pick']['30']]['30'])} kWh" for s in ("all", "house", "camp")
+                    if bt.get(s) and bt[s]["mae"][bt[s]["pick"]["30"]]["30"] is not None) + ".",
+        f"Strefa 2 (tańsza o {pl(gap_zl, 2)} zł/kWh) to {pl(z2['house'])} % zużycia domu i {pl(z2['camp'])} % zużycia kempingu; "
+        f"każda kWh przeniesiona na 13:00–15:00, 22:00–06:00 albo na dzień wolny oszczędza {pl(gap_zl, 2)} zł.",
         "Przekładnik prądowy fazy 1 w liczniku SUPLA jest założony odwrotnie (pobór liczy się jako oddawanie, także w nocy); "
         "program to koryguje, ale po montażu fotowoltaiki na kempingu trzeba go przełożyć.",
-        f"SUPLA traci łączność: w tym miesiącu ma pełne dane tylko z {full_nov} dób; energię z przerw program rozkłada równo "
-        "(szare pasy na wykresie dziennym).",
+        f"SUPLA traci łączność: w tym miesiącu ma pełne dane z {full_month} z {len(month_days)} dób; energię z przerw program "
+        "rozkłada równo (szare pasy na wykresie dziennym).",
     ]
-    mod = {s: m["sites"][s].get("model", {}) for s in ("house", "camp")}
     r = m.get("readings") or []
     first_reading = f"{r[0][0][8:10]}.{r[0][0][5:7]}" if r else "—"
-    invoice_rows, worst = "", 0.0
-    for iv in E.load("invoices.json", []):
+    checks = E.invoice_checks(sites["all"], year_kwh)
+    invoice_rows = ""
+    for iv, kwh, zl in checks:
         a, b = date.fromisoformat(iv["start"]), date.fromisoformat(iv["end"])
-        ds = [a + timedelta(days=i) for i in range((b - a).days)]
-        if not all(d in meter for d in ds):
-            continue  # Moj Licznik history does not cover this invoice
-        kwh = sum(meter[d][0] + meter[d][1] for d in ds)
-        zl = sum(E.day_cost(meter[d][0], meter[d][1], d, year_kwh) for d in ds)
-        if b.year >= 2026:  # 2025 invoices ran on the 2025 prices, which these rates do not model
-            worst = max(worst, abs(zl / iv["zl"] - 1) * 100)
-        invoice_rows += (f"<tr><td>{iv['number']}</td><td>{a:%d.%m.%Y}–{b:%d.%m.%Y}</td><td>{iv['kwh']:,} / {kwh:,.0f}</td>"
-                         f"<td>{iv['zl']:,.2f} zł</td><td>{zl:,.2f} zł</td><td>{zl - iv['zl']:+.2f} zł</td></tr>")
-    insights.insert(0, f"Stawki są sprawdzone na fakturach Energa: kWh zgadzają się co do 1 kWh, a kwoty faktur z 2026 r. z dokładnością do {worst:.1f} % "
-                       "(faktura FES/00011 z 2025 r. odbiega o 2,6 %, bo w 2025 r. obowiązywały inne ceny). "
-                       "Twoja umowa ma tańszą energię niż cennik standardowy (0,7512 i 0,4908 zł/kWh brutto) i nie ma opłaty handlowej.")
+        invoice_rows += (f"<tr><td>{html.escape(str(iv.get('number', '?')))}</td><td>{a:%d.%m.%Y}–{b:%d.%m.%Y}</td>"
+                         f"<td>{pl(iv.get('kwh', 0))} / {pl(kwh)}</td><td>{pl(float(iv['zl']), 2)} zł</td><td>{pl(zl, 2)} zł</td>"
+                         f"<td>{spl(zl - float(iv['zl']), 2)} zł</td></tr>")
+    now = [(iv, kwh, zl) for iv, kwh, zl in checks if iv["end"][:4] >= "2026"]
+    old = [(iv, kwh, zl) for iv, kwh, zl in checks if iv["end"][:4] < "2026"]
+    if now:
+        worst = max(abs(zl / float(iv["zl"]) - 1) * 100 for iv, _, zl in now)
+        kwh_gap = max(abs(kwh - float(iv.get("kwh", kwh))) for iv, kwh, _ in now)
+        insights.insert(0, f"Stawki są sprawdzone na {len(now)} fakturach Energa z 2026 r.: kWh zgadzają się z dokładnością do {pl(kwh_gap)} kWh, "
+                           f"a kwoty z dokładnością do {pl(worst, 1)} %"
+                           + (f"; faktury sprzed 2026 r. (liczba: {len(old)}) odbiegają o "
+                              f"{pl(max(abs(zl / float(iv['zl']) - 1) * 100 for iv, _, zl in old), 1)} % lub mniej, bo program liczy stawkami z 2026 r."
+                              if old else ".")
+                           + f" Umowa ma tańszą energię niż cennik standardowy ({pl(E.ENERGY[0], 4)} i {pl(E.ENERGY[1], 4)} zł/kWh brutto) "
+                           "i nie ma opłaty handlowej.")
     if r and p.get("szkutnik"):
-        sz = p["szkutnik"]
-        insights.insert(2, f"Szkutnik (lokator) zużył od {first_reading} {sz['year']['kwh']:,.0f} kWh za {sz['year']['zl']:,.0f} zł, "
-                           f"w tym miesiącu {sz['month']['kwh']:,.0f} kWh za {sz['month']['zl']:,.0f} zł (z udziałem w opłatach stałych). "
-                           "Dokładność rośnie z każdym cotygodniowym zdjęciem licznika.")
-    analysis_html = analysis(today, sites, t, cdays, m, year_kwh, insights)
+        sz_p = p["szkutnik"]
+        insights.insert(2, f"Szkutnik (lokator) zużył od {first_reading} {pl(sz_p['year']['kwh'])} kWh za {pl(sz_p['year']['zl'])} zł, "
+                           f"w tym miesiącu {pl(sz_p['month']['kwh'])} kWh za {pl(sz_p['month']['zl'])} zł (z udziałem w opłatach stałych).")
+    analysis_html = analysis(today, sites, t, m, insights)
+
+    tot = [(months[k]["house"][0] + months[k]["camp"][0], months[k]["camp"][0]) for k in keys]
+    k_peak = max(range(len(keys)), key=lambda i: tot[i][0]) if keys else None
+    kwh_head = (f"Kemping zużył {pl(sum(c for _, c in tot) / sum(a for a, _ in tot) * 100)} % prądu licznika; szczyt: "
+                f"{MONTHS_FULL[keys[k_peak][1] - 1]} {keys[k_peak][0]}, {pl(tot[k_peak][0])} kWh" if keys else "Zużycie miesięczne")
+    zl_peak = max(range(len(zl_rows)), key=lambda i: zl_rows[i][1] + zl_rows[i][2]) if zl_rows else None
+    zl_head = (f"Najdroższy miesiąc: {MONTHS_FULL[keys[zl_peak][1] - 1]} {keys[zl_peak][0]}, {pl(zl_rows[zl_peak][1] + zl_rows[zl_peak][2])} zł "
+               f"(dom {pl(zl_rows[zl_peak][1])}, kemping {pl(zl_rows[zl_peak][2])})" if zl_peak is not None else "Koszt miesięczny")
+    months_sub = (f"miesiące z danymi SUPLA od pierwszego pełnego, ostatni do {today:%d.%m.%Y}; dom u dołu słupka, kemping kreskowany")
+    avg90 = {s: sum(v for _, v in daily[s]) / len(daily[s]) if daily[s] else 0 for s in daily}
+    day_head = f"W 90 dobach kemping zużywał średnio {pl(avg90['camp'], 1)} kWh na dobę, dom {pl(avg90['house'], 1)} kWh"
+    day_sub = (f"doby od {d90[0]:%d.%m} do {d90[-1]:%d.%m}; kemping linią przerywaną; szare pasy: doby bez pełnych danych "
+               f"SUPLA ({len(gaps)})")
+    tenant = "".join(f"<p>{html.escape(x)}</p>" for x in E.tenant_lines(m, today, pl))
     doc = f"""<!doctype html><html lang="pl"><meta charset="utf-8"><title>Prąd: dom i kemping</title>
 <style>
 @page {{ size: A4; margin: 14mm; }}
@@ -289,29 +391,45 @@ table {{ border-collapse: collapse; width: 100%; margin: 4px 0 8px; }}
 td, th {{ border-bottom: 1px solid {GRID}; padding: 4px 6px; text-align: right; vertical-align: top; }}
 td:first-child, th:first-child {{ text-align: left; }}
 .page {{ break-after: page; }} .two {{ display: flex; gap: 12px; }} .two > div {{ flex: 1; }}
-li {{ margin-bottom: 5px; line-height: 1.35; }}
+li {{ margin-bottom: 5px; line-height: 1.35; }} p {{ line-height: 1.35; margin: 4px 0; }}
 </style>
 <div class="page">
-<h1>Prąd: dom i kemping</h1>
-<div class="sub">Stan na {today:%d.%m.%Y}, licznik Energa do {m.get('last_hour') or '—'}; taryfa G12w; kwoty brutto z opłatami stałymi podzielonymi według kWh każdego dnia.
-Kemping mierzy podlicznik SUPLA, dom = licznik Energa − kemping.</div>
-<table><tr><th></th><th>razem (dom + kemping)</th><th>dom</th><th>kemping</th><th>w tym szkutnik (od {first_reading})</th></tr>{table}</table>
-{stacked_bars(kwh_rows, "kWh", "Zużycie miesięczne (kWh)")}
-{stacked_bars(zl_rows, "zł", "Koszt miesięczny (zł brutto)")}
+<h1>Prąd: dom, kemping i szkutnik</h1>
+<div class="sub">Stan na {today:%d.%m.%Y}, licznik Energa do {m.get('last_hour') or '—'}; taryfa {html.escape(str(m.get('tariff') or '—'))};
+kwoty brutto z opłatami stałymi podzielonymi według kWh każdego dnia. Kemping mierzy podlicznik SUPLA, dom = licznik Energa − kemping;
+szkutnik poza sezonem = cały kemping, w sezonie = jego licznik analogowy.</div>
+<table><tr><th></th><th>razem (licznik)</th><th>dom</th><th>kemping</th><th>w tym szkutnik (od {first_reading})</th></tr>{table}</table>
+{stacked_bars(kwh_rows, "kWh", kwh_head, months_sub)}
+{stacked_bars(zl_rows, "zł", zl_head, months_sub)}
+</div>
+<div class="page">
 <h2>Spostrzeżenia</h2><ol>{''.join(f'<li>{html.escape(x)}</li>' for x in insights)}</ol>
+{lines(daily, "kWh", day_head, day_sub, gaps)}
+</div>
+<div class="page">
+<h2>Prognoza: metoda z backtestu, pasma z błędów backtestu</h2>
+{bands_chart(fc, 7)}
+{bands_chart(fc, 30)}
+<table><tr><th></th><th>metoda</th><th>7 dób</th><th>80 %</th><th>95 %</th><th>metoda</th><th>30 dób</th><th>80 %</th><th>95 %</th></tr>{ftable}</table>
+<div class="two"><div>{scatter(sc['house'], mod['house'].get('r2', 0), "Dom")}</div>
+<div>{scatter(sc['camp'], mod['camp'].get('r2', 0), "Kemping")}</div></div>
 </div>
 <div>
-{lines(daily, "kWh", "Zużycie dzienne, ostatnie 90 dni (kemping linią przerywaną)", gaps)}
-<div class="two"><div>{scatter(sc['house'], mod['house'].get('r2', 0), "Dom: zużycie a temperatura")}</div>
-<div>{scatter(sc['camp'], mod['camp'].get('r2', 0), "Kemping: zużycie a temperatura")}</div></div>
+<h2>Odchylenia: rzeczywiste minus prognoza z dnia poprzedniego</h2>
+<table><tr><th></th><th>doba poprzednia</th><th>7 dób</th><th>30 dób</th></tr>{dtable}</table>
+<h2>Szkutnik</h2>{tenant}
 <h2>Sprawdzenie na fakturach Energa</h2><table><tr><th>faktura</th><th>okres</th><th>kWh faktura / Mój Licznik</th><th>kwota faktury</th><th>wyliczenie programu</th><th>różnica</th></tr>{invoice_rows}</table>
-<h2>Prognoza</h2><table><tr><th></th><th>dom</th><th>kemping</th></tr>{ftable}</table>
 <h2>Cena 1 kWh (brutto)</h2><table>
-<tr><td>strefa 1 (dzienna)</td><td>{E.ZONE_PRICE[0]:.4f} zł</td></tr><tr><td>strefa 2 (nocna i weekend)</td><td>{E.ZONE_PRICE[1]:.4f} zł</td></tr>
-<tr><td>opłaty stałe licznika</td><td>{sum(E.MONTHLY.values()) + E.capacity_fee(year_kwh):.2f} zł/mies.</td></tr></table>
+<tr><td>strefa 1 (dzienna)</td><td>{pl(E.ZONE_PRICE[0], 4)} zł</td></tr><tr><td>strefa 2 (nocna i dni wolne)</td><td>{pl(E.ZONE_PRICE[1], 4)} zł</td></tr>
+<tr><td>opłaty stałe licznika</td><td>{pl(sum(E.MONTHLY.values()) + E.capacity_fee(year_kwh), 2)} zł/mies.</td></tr></table>
 {analysis_html}
-<div class="sub">Źródła: Mój Licznik (Energa-Operator), SUPLA Cloud, Open-Meteo; stawki z faktury Energa FES/00016 (20.08–19.10.2026).</div>
+<div class="sub">Źródła: Mój Licznik (Energa-Operator), SUPLA Cloud, Open-Meteo; stawki z faktury Energa, sprawdzane na każdej fakturze z tabeli.</div>
 </div></html>"""
+    return doc, m
+
+
+def main(out_dir):
+    doc, _ = build(date.today())
     os.makedirs(out_dir, exist_ok=True)
     page = os.path.join(out_dir, "report.html")
     with open(page, "w") as f:
@@ -322,7 +440,47 @@ Kemping mierzy podlicznik SUPLA, dom = licznik Energa − kemping.</div>
     print(pdf)
 
 
+def check_report(doc, m, today):
+    """[(label, ok)]: the report shows `energy`'s numbers for the same day and state, and no sentence keeps a
+    figure typed into the code."""
+    p = {s: m["sites"][s]["periods"] for s in E.SITES}
+    fc = {s: m["sites"][s].get("forecast") for s in E.SITES}
+    has = lambda text: html.escape(text) in doc
+    out = [("periods of every site match energy", all(has(f"{pl(p[s][k]['kwh'], 1)} kWh") and has(f"{pl(p[s][k]['zl'], 2)} zł")
+                                                     for s in E.SITES for k in p[s]))]
+    out.append(("forecasts, bands and methods match energy", all(
+        has(f"{pl(fc[s][n]['kwh'])} kWh") and has(f"{pl(fc[s][n]['zl'])} zł") and has(f"{pl(fc[s][n][k][0])}–{pl(fc[s][n][k][1])}")
+        and has(f"({fc[s]['pick'][n[:-1]]})") for s in E.SITES if fc[s] for n in ("7d", "30d") for k in ("kwh80", "kwh95", "zl80", "zl95")
+        if fc[s][n].get(k))))
+    out.append(("deviations over 1, 7 and 30 days match energy", all(
+        f"{spl(x['kwh'], 1)} kWh<br>{spl(x['zl'], 2)} zł" in doc for s in E.SITES for x in (m["sites"][s].get("dev") or {}).values())))
+    out.append(("szkutnik section is energy's", all(has(x) for x in E.tenant_lines(m, today, pl))))
+    out.append(("invoice check is energy's", all(has(f"{pl(zl, 2)} zł") for _, _, zl in E.invoice_checks(m["days"]["all"], m["year_kwh"]))))
+    gap = E.ZONE_PRICE[0] - E.ZONE_PRICE[1]
+    out.append(("no typed figures: zone gap, R², 4 weeks, invoice numbers, hourly draw",
+                f"tańsza o {pl(gap, 2)} zł/kWh" in doc and (round(gap, 2) == 0.70 or "0,70 zł" not in doc)
+                and "R² 0,00), więc" not in doc and "4 tygodni" not in doc and "0,7–1,2" not in doc
+                and not any(str(iv.get("number")) in doc[doc.index("<ol>"):doc.index("</ol>")] for iv in E.load("invoices.json", []))))
+    out.append(("pearson and percentile", abs(pearson([1, 2, 3, 4], [2, 4, 6, 8]) - 1) < 1e-12 and pearson([1, 2], [1, 2]) == 0.0
+                and pct(list(range(1, 101)), 0.05) == 6 and pl(12329.4) == "12\u00a0329" and pl(0.6498, 2) == "0,65"
+                and pl(-0.001, 2) == "0,00" and spl(-0.4) == "0" and spl(-3.36, 1) == "-3,4"))
+    return out
+
+
+def selftest():
+    today = date.today()
+    m0 = E.compute(today)
+    if not m0.get("fetched_at"):
+        sys.exit("energy-charts: no data in the state yet, run `energy fetch` first")
+    doc, _ = build(today)
+    ok = True
+    for label, cond in check_report(doc, E.compute(today), today):  # a second, independent run of energy
+        print(("OK   " if cond else "FAIL ") + label)
+        ok &= bool(cond)
+    sys.exit(0 if ok else 1)
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    main(sys.argv[1])
+    selftest() if sys.argv[1] == "--test" else main(sys.argv[1])
