@@ -10,7 +10,7 @@ Skrypty powłoki używane przez lokalną [konfigurację dwmblocks](https://githu
 
 | Skrypt | Działanie | Dodatkowe wymagania |
 |---|---|---|
-| `weather` | Czyta bezpośrednio prognozę w JSON i JSONL, pokazuje fakty po kolei i alerty o zmianach; `--facts`, `--ack` i `--turn` sterują wyświetlaniem. | `jq`, GNU `date`, pliki prognozy; `pkill` do odświeżenia paska. |
+| `weather` | Czyta bezpośrednio prognozę w JSON i JSONL i pokazuje po kolei zwięzłe fakty obok 3 dni z `forecast3`; cała sekcja pogody ma stałą szerokość 80 znaków. Wykresy sparkline na najbliższe 24 h (12 słupków po 2 h, znaki U+2581–U+2588) dla temperatury, opadu deszczu albo śniegu i porywów wchodzą do rotacji, jeżeli mieszczą się w całości. Ostrzeżenia według kryteriów IMGW-PIB stopnia 1 (silny wiatr, silny mróz, intensywne opady śniegu, opady marznące, intensywne opady deszczu, przymrozki wiosną) i nagłe zmiany prognozy migają do kliknięcia; `--facts`, `--ack` i `--turn` sterują wyświetlaniem. | `jq`, GNU `date`, pliki prognozy, `next3` z `energy fetch` dla ostrzeżeń na 3 kolejne dni; `pkill` do odświeżenia paska; opcjonalny plik `~/.config/dwm-bar/location` z 1 linią `lat lon` dla godzin wschodu i zachodu słońca. |
 | `ping-artix` | Wypisuje wynik z pamięci podręcznej i uruchamia pomiar w tle co najwyżej raz na ustawiony odstęp. | `ping`, `awk`; dostęp sieciowy do `PING_HOST` (domyślnie `artixlinux.org`). |
 | `cc-usage` | Czyta najnowsze zapisane limity Claude i oznacza minione godziny resetu znakiem `?`. | `jq`, GNU `date`, `~/.claude/rate_limits.json`. |
 | `codex-usage` | Szuka w 20 najnowszych plikach rollout najnowszego wpisu o limicie głównym. | `jq`, GNU `find` i `date`, lokalne logi Codex; obsługuje tylko zapisany kształt danych, więc inna wersja CLI wymaga sprawdzenia. |
@@ -27,14 +27,14 @@ Skrypty powłoki używane przez lokalną [konfigurację dwmblocks](https://githu
 
 ## Sprawdzenie offline
 
-`weather --test` używa syntetycznych plików prognozy. Test wywołuje też procedury z `pkill`. Uruchom więc test w osobnej przestrzeni nazw procesów, żeby nie wysłać sygnału do działającego paska. Na Linuksie z włączonymi nieuprzywilejowanymi przestrzeniami nazw użytkownika:
+`weather --test` używa syntetycznych plików prognozy i uruchamia też `forecast3 --test`. Test stawia atrapę `pkill` na początku `PATH`, więc procedury kliknięć nie wysyłają sygnału do działającego paska. Osobna przestrzeń nazw procesów dodatkowo izoluje test. Na Linuksie z włączonymi nieuprzywilejowanymi przestrzeniami nazw użytkownika:
 
 ```sh
 unshare --user --map-root-user --pid --fork --mount-proc --net \
   env TZ=Europe/Warsaw ./weather --test
 ```
 
-W dniu 2026-09-21 ten test zwrócił **26 udanych sprawdzeń** i 0 błędów. Test sprawdza formatowanie, rotację i alerty prognozy, a nie sprzęt ani działające usługi. Dane testowe wschodu i zachodu słońca wymagają jawnej strefy czasowej.
+W dniu 2026-11-29 ten test zwrócił **78 udanych sprawdzeń** (w tym 10 z `forecast3`) i 0 błędów. Test sprawdza formatowanie, wykresy sparkline, szerokość sekcji, rotację, ostrzeżenia i alerty prognozy, a nie sprzęt ani działające usługi. Dane testowe wschodu i zachodu słońca wymagają jawnej strefy czasowej.
 
 `cpu --test` przekierowuje stan skryptu do tymczasowego katalogu domowego, ale nadal czyta sprzęt; to nie jest syntetyczny test sprzętu. Audyt uruchomił 6 asercji na kopii tymczasowej, w której każda ścieżka sprzętowa wskazywała dane testowe: 6 asercji przeszło.
 
