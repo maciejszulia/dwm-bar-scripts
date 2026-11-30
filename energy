@@ -857,6 +857,8 @@ def compute(today, usage=None, camp=None, temps=None, forecasts=None, fresh=Fals
     temps = temps if temps is not None else load("temps.json", {"t": {}})
     forecasts = forecasts if forecasts is not None else read_forecasts()
     meter = {date.fromisoformat(k): v for k, v in usage.get("days", {}).items()}
+    if today in meter:  # Energa flags the running day complete ("cplt") hours before midnight
+        meter[today] = [meter[today][0], meter[today][1], False]
     cdays = {date.fromisoformat(k): v for k, v in camp.get("days", {}).items()}
     t = {date.fromisoformat(k): v for k, v in temps.get("t", {}).items()}
     year_kwh = sum(v[0] + v[1] for d, v in meter.items() if today - timedelta(days=365) < d <= today)
@@ -1232,6 +1234,8 @@ def selftest():
     save(BACKTEST, {"sites": m["backtest"]})  # later compute() calls reuse it, as the bar does
     hm, cm = m["sites"]["house"], m["sites"]["camp"]
     check("week runs Monday to today", abs(cm["periods"]["week"]["kwh"] - 18) < 1e-9)
+    # Energa flags the running day complete hours before it ends; the backtest of all must not take it whole
+    check("the running day is never complete", usage["days"][today.isoformat()][2] and m["days"]["all"][today][2] is False)
     check("month from the 1st", abs(cm["periods"]["month"]["kwh"] - 25 * 6) < 1e-9)
     check("house model fits the synthetic house", abs(hm["model"]["a"] - 20) < 1e-6 and abs(hm["model"]["b"] - 2.5) < 1e-6)
     check("forecast follows the forecast temperature",
