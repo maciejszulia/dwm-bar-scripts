@@ -9,7 +9,8 @@ the `energy facts` lines one at a time.
 
   energy fetch    pull Energa, SUPLA and temperatures (run hourly by ~/.local/sv/energy)
   energy report   full breakdown in the terminal, no network
-  energy facts    bar lines, no network
+  energy facts    bar lines, no network; `stove facts` lines follow when `stove` is in PATH
+  energy json     the model and the zone rates as JSON, no network (`energy fetch` also writes it to panel.json)
   energy backtest compare the forecast methods walk-forward, keep the best per horizon, no network
   energy reading KWH [YYYY-MM-DD HH:MM]   one photo of szkutnik's analog meter
   energy season start|end YYYY-MM-DD     a guest season begins / its last guest leaves; outside the guest
@@ -28,7 +29,9 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -61,6 +64,7 @@ PER_KWH = {"jakościowa": 0.0408, "OZE": 0.00898, "kogeneracyjna": 0.00369}  # z
 MONTHLY = {"abonamentowa (zdalny odczyt, okres 2 m-ce)": 0.86, "stała sieciowa (3 fazy)": 24.81}  # zl/month
 ZONE_PRICE = tuple(e + n + sum(PER_KWH.values()) for e, n in zip(ENERGY, NETWORK))
 
+STOVE = ["stove", "facts"]  # the wood boiler's bar lines, appended to `energy facts` when the program exists
 HDD_BASE = 15.5  # degC; heating degree day = max(0, base - mean temperature)
 # Forecast methods, compared walk-forward by `energy backtest`; each horizon uses the one with the least MAE.
 METHODS = ("M1", "M2", "M3", "M4")
@@ -379,6 +383,7 @@ def fetch():
     model = compute(today, fresh=fresh)
     if fresh:
         save(BACKTEST, {"made": today.isoformat(), "sites": model["backtest"]})
+    save("panel.json", panel(today, model))
     log = os.path.join(STATE, "forecasts.jsonl")
     done = made_today(log, today)
     with open(log, "a") as f:
@@ -888,6 +893,39 @@ def compute(today, usage=None, camp=None, temps=None, forecasts=None, fresh=Fals
 
 # ---------- output ----------
 
+def jsonable(o):
+    """compute() output as plain JSON: date keys and values as ISO text, tuples as lists, NaN and inf as null."""
+    if isinstance(o, dict):
+        return {k.isoformat() if isinstance(k, date) else k: jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [jsonable(x) for x in o]
+    if isinstance(o, date):
+        return o.isoformat()
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
+    return o
+
+
+def panel(today, m=None):
+    """The model for the panel page: compute() plus the gross zł per kWh in both zones (energy, variable network
+    rate and the per-kWh fees; the monthly fixed charges are not in it)."""
+    return {"generated": datetime.now().isoformat(timespec="seconds"), "today": today.isoformat(),
+            "rates": {"zone1": ZONE_PRICE[0], "zone2": ZONE_PRICE[1], "energy": list(ENERGY), "network": list(NETWORK),
+                      "per_kwh_fees": sum(PER_KWH.values()), "monthly_zl": sum(MONTHLY.values())},
+            "model": jsonable(m if m is not None else compute(today))}
+
+
+def stove_facts():
+    """`stove facts` lines; a missing program, an error or a 5 s timeout gives none."""
+    if not shutil.which(STOVE[0]):
+        return []
+    try:
+        r = subprocess.run(STOVE, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [x for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
+
+
 def num(x):
     return f"{x:.2f}" if x < 10 else f"{x:.1f}" if x < 100 else f"{x:.0f}"
 
@@ -901,7 +939,7 @@ def facts(today=None, m=None, now=None):
     m = m or compute(today)
     now = now or time.time()
     if not m.get("fetched_at"):
-        return ["power: no data yet"]
+        return ["power: no data yet"] + stove_facts()
     lines = []
     camp_at = m.get("camp_at") or 0
     off_season = m.get("off_season")  # szkutnik = camp, no photos needed
@@ -937,7 +975,7 @@ def facts(today=None, m=None, now=None):
                 shown = x["days"]
                 pct = f" {round(x['pct']):+d}%" if x["pct"] is not None else ""
                 lines.append(f"\004{site}\001 dev{shown}d {snum(x['kwh'])}kWh {snum(x['zl'])}zł{pct}")
-    return lines
+    return lines + stove_facts()
 
 
 SPARK = "▁▂▃▄▅▆▇█"  # U+2581..U+2588, 8 levels; the bar font (JetBrainsMono Nerd Font) draws each one cell wide
@@ -1148,8 +1186,9 @@ def selftest():
     import contextlib
     import io
     import tempfile
-    global STATE, LOCATION, WEATHER_MODEL, open_meteo
+    global STATE, LOCATION, WEATHER_MODEL, STOVE, open_meteo
     STATE = tempfile.mkdtemp()  # the self-test never reads or writes the real state
+    STOVE = [os.path.join(STATE, "no-stove"), "facts"]  # the real `stove` stays out of the facts checked below
     LOCATION, WEATHER_MODEL = os.path.join(STATE, "location"), os.path.join(STATE, "weather-model")
     os.environ["TZ"] = "Europe/Warsaw"  # the meters and the zones live in Polish time
     time.tzset()
@@ -1373,6 +1412,23 @@ def selftest():
           st["next3"] == [[iso(i), -1.0, 4.0, 71, 0.4, None, 9.7] for i in (1, 2, 3)] and st["model"] == "icon_seamless"
           and "&models=icon_seamless" in calls[1] and "wind_speed_unit=ms" in calls[1] and st["forecast_to"] == iso(1)
           and st2["model"] == "best_match" and "models=" not in calls[-1])
+
+    # `energy json`: plain JSON for the panel page; `stove facts` lines follow the power lines
+    pj = json.loads(json.dumps(panel(today, m), allow_nan=False))
+    check("json: compute() with ISO date keys and both zone rates", pj["rates"]["zone1"] == ZONE_PRICE[0]
+          and pj["rates"]["zone2"] == ZONE_PRICE[1] and today.isoformat() in pj["model"]["days"]["house"]
+          and pj["model"]["sites"]["house"]["periods"]["month"]["kwh"] == m["sites"]["house"]["periods"]["month"]["kwh"])
+    base = facts(today, m, now=2.0)
+    fake, got = os.path.join(STATE, "stove"), []
+    STOVE = [fake, "facts"]
+    for body in ("echo 'stv next 19:40 12kg to 01:10'", "echo boom; exit 1"):
+        with open(fake, "w") as f:
+            f.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(fake, 0o700)
+        got.append(facts(today, m, now=2.0))
+    STOVE = [os.path.join(STATE, "no-stove"), "facts"]
+    check("facts: stove lines appended; a failing or missing stove changes nothing",
+          got == [base + ["stv next 19:40 12kg to 01:10"], base] and facts(today, m, now=2.0) == base)
     sys.exit(0 if ok else 1)
 
 
@@ -1391,6 +1447,8 @@ if __name__ == "__main__":
         print(line + " " * max(0, 31 - len(re.sub(r"[\x01-\x1f]", "", line))))
     elif cmd == "report":
         report()
+    elif cmd == "json":
+        print(json.dumps(panel(date.today()), allow_nan=False))
     elif cmd == "reading":
         add_reading(sys.argv[2:])
     elif cmd == "season":
