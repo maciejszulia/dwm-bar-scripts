@@ -1021,7 +1021,8 @@ BAR_DWELL = 30  # seconds one fact stays on the bar
 
 def bar(step=0, now=None, make=facts):
     """The power block on the dwm bar: one fact per BAR_DWELL seconds, exactly 31 visible characters. The facts come
-    from bar.json. A wheel tick moves `step` facts: bar.spin keeps [time of the tick, fact shown then]."""
+    from bar.json. A wheel tick moves `step` facts: bar.spin keeps [the next BAR_DWELL boundary of the clock, the fact
+    chosen]. Facts change only on those boundaries, when dwmblocks refreshes the block, so the bar is never behind."""
     now = int(time.time() if now is None else now)
     cache = load("bar.json", {})
     if not 0 <= now - cache.get("at", 0) < BAR_REBUILD:
@@ -1029,9 +1030,9 @@ def bar(step=0, now=None, make=facts):
         cache = {"at": now, "lines": [x for x in make() if "no stack measured" not in x]}
         save("bar.json", cache)
     t0, pos = load("bar.spin", [0, 0])
-    pos += (now - t0) // BAR_DWELL + step
+    pos += max(0, (now - t0) // BAR_DWELL) + step
     if step:
-        save("bar.spin", [now, pos])
+        save("bar.spin", [(now // BAR_DWELL + 1) * BAR_DWELL, pos])
     lines = cache["lines"] or ["power: no data yet"]
     line = bar_fit(lines[pos % len(lines)])
     return line + " " * max(0, 31 - len(re.sub(r"[\x01-\x1f]", "", line)))
@@ -1466,9 +1467,13 @@ def selftest():
     n = len(calls), show(t + 299) and len(calls), show(t + 300) and len(calls)
     check("bar: facts recomputed only after 300 s", n == (1, 1, 2))
     t += 360  # fact a again
-    got = [show(t + 10, 1), show(t + 39), show(t + 40), show(t + 41, -1), show(t + 42, -1), show(t + 43, -1)]
-    check("bar: a wheel tick steps one fact and restarts its 30 s; back past the first fact wraps",
-          [x.rstrip()[-1] for x in got] == ["b", "b", "c", "b", "a", "c"])
+    got = [show(t + 10, 1), show(t + 59), show(t + 60), show(t + 70, -1), show(t + 71, -1), show(t + 72, -1), show(t + 119), show(t + 120)]
+    check("bar: a wheel tick steps one fact, which stays until the second 30 s clock boundary; back past the first wraps",
+          [x.rstrip()[-1] for x in got] == ["b", "b", "c", "b", "a", "c", "c", "a"])
+    t += 180
+    save("bar.spin", [t, 0])
+    got = [show(t + 29, 1), show(t + 30), show(t + 59), show(t + 60)]
+    check("bar: a wheel tick 1 s before a boundary still gives the fact 30 s", [x.rstrip()[-1] for x in got] == ["b", "b", "b", "c"])
     sys.exit(0 if ok else 1)
 
 
