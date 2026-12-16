@@ -30,6 +30,10 @@ if [ "${1:-}" = --test ]; then	# samotest w tymczasowym HOME: prawdziwy `manual`
 	ok 'LPM po max wraca do auto' "$(cat "$m")" auto
 	printf '99°C 100%% 9.9GHz\n' > "$t/cpu-block.last"; out=$(run 2)
 	ok 'klik pokazuje pomiar z ostatniego tiku' "${out%%GHz*}GHz" '99°C 100% 9.9GHz'
+	for w in '79 79°C' '80 \00580°C\001' '90 \00390°C\001'; do
+		want=$(printf "${w#* }"); out=$(CPU_TEMP=${w%% *} run '')
+		ok "kolor przy ${w%% *} °C" "${out%% *}" "$want"
+	done
 	exit $fail
 fi
 case ${BUTTON:-} in
@@ -45,7 +49,9 @@ fan=$(awk -v f="$floor" '/^speed:/ {r=$2} /^level:/ {l=$2} END {sub("disengaged"
 fan=''	# ponytail: fan hidden on the bar (owner 2026-11-27, "na razie"); delete this line and set signal 17 in blocks.h to bring it back
 # klik nie mierzy od nowa: temperatura, obciążenie i takt są z ostatniego tiku, zmienia się tylko wiatrak
 [ -n "${BUTTON:-}" ] && IFS= read -r meas 2>/dev/null < "$LAST" && { printf '%s%s\n' "$meas" "$fan"; exit; }
-t=$(( $(cat "$(grep -l x86_pkg_temp /sys/class/thermal/thermal_zone*/type | sed 's/type$/temp/')") / 1000 ))
+t=${CPU_TEMP:-$(( $(cat "$(grep -l x86_pkg_temp /sys/class/thermal/thermal_zone*/type | sed 's/type$/temp/')") / 1000 ))}	# CPU_TEMP: self-test only
+# dwm colours: yellow (\005, SchemeCaut) from 80 °C, red (\003, SchemeWarn) from 90 °C; \001 goes back to normal
+if [ "$t" -ge 90 ]; then hot='\003' cool='\001'; elif [ "$t" -ge 80 ]; then hot='\005' cool='\001'; else hot='' cool=''; fi
 read -r _ u n s i w q sq _ < /proc/stat
 idle=$((i + w)); total=$((u + n + s + i + w + q + sq)); util=0
 # okno krótsze niż ~0,25 s (klik zaraz po ticku) daje losowe 0/100 % i zmienia szerokość bloku: wtedy
@@ -56,5 +62,5 @@ if [ -r "$S" ] && read -r p_idle p_total p_util < "$S"; then
 fi
 [ "${d:-200}" -ge 200 ] && echo "$idle $total $util" > "$S"
 ghz=$(awk '{s+=$1; n++} END {printf "%.1f", s/n/1e6}' /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq)
-meas=$(printf '%d°C %3d%% %sGHz' "$t" "$util" "$ghz"); echo "$meas" > "$LAST"
+meas=$(printf "$hot%d°C$cool %3d%% %sGHz" "$t" "$util" "$ghz"); echo "$meas" > "$LAST"
 printf '%s%s\n' "$meas" "$fan"
