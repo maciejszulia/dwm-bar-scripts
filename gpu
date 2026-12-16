@@ -1,2 +1,14 @@
 #!/bin/sh
-nvidia-smi --query-gpu=temperature.gpu,utilization.gpu --format=csv,noheader,nounits | awk -F', ' '{print $1"°C "$2"%"}'
+# dwm bar block: temperature and load of the NVIDIA GPU. In eco mode the driver is not loaded
+# (blacklisted on the kernel command line): print 'eco' when the command line has tryb=eco, else '-'.
+# The driver test comes first because nvidia-smi without a driver takes 0.7-1.5 s to fail, and
+# dwmblocks runs the blocks one after another, so the clock on the bar skipped seconds.
+# Install:  install -m 0755 gpu ~/.local/bin/gpu
+if [ -e /proc/driver/nvidia/version ] &&
+  out=$(nvidia-smi --query-gpu=temperature.gpu,utilization.gpu --format=csv,noheader,nounits 2>/dev/null) && [ -n "$out" ]; then
+  echo "$out" | awk -F', ' '{print $1"°C "$2"%"}'
+elif grep -q 'tryb=eco' /proc/cmdline 2>/dev/null; then
+  echo eco
+else
+  echo -
+fi
