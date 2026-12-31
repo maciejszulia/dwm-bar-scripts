@@ -1,3 +1,4 @@
 #!/bin/sh
 brightnessctl set +5%
+brightness-external >/dev/null 2>&1 &
 pkill -RTMIN+14 dwmblocks
