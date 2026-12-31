@@ -1,0 +1,13 @@
+#!/bin/sh
+# Copy the laptop panel's brightness (percent) to the external monitor over DDC/CI.
+# One instance runs at a time and repeats until the value stops changing.
+# --noverify: through the dock, writes take 0.14 s and land, but reads are slow and often garbled.
+# The pause matters: this monitor drops a write that comes 0.4 s or less after the previous one.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/brightness-external.lock"
+flock -n 9 || exit 0
+last=
+while pct=$(brightnessctl -m -c backlight | cut -d, -f4 | tr -d %); [ "$pct" != "$last" ]; do
+	ddcutil --skip-ddc-checks --noverify setvcp 10 "$pct"
+	last=$pct
+	sleep 0.8
+done
