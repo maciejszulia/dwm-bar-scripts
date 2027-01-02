@@ -86,3 +86,5 @@ Repozytorium używa listy dozwolonych plików w [.gitignore](.gitignore); pierwo
 ## Licencja
 
 MIT. Patrz [LICENSE](LICENSE).
+
+Wsparcie projektu (dobrowolne): [adresy portfeli](https://maciejszulia.github.io/wallets/).
